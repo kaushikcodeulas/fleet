@@ -1,6 +1,9 @@
 import React, { useContext, useState, useRef, useEffect } from "react";
-import { AppState } from "react-native";
+import { AppState, Platform } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import ExpoPip from "expo-pip";
+
+import { safeJsonParse } from "../utils/apiUtils";
 
 const CommonContext = React.createContext();
 
@@ -15,14 +18,41 @@ export const CommonContextProvider = ({ children }) => {
 
   useEffect(() => {
     isNavigatingRef.current = isNavigating;
+    if (Platform.OS === 'android') {
+      try {
+        if (isNavigating) {
+          // Enable automatic PiP when user minimizes the app (Android 12+)
+          ExpoPip.setPictureInPictureParams({
+            autoEnterEnabled: true,
+            width: 16,
+            height: 9,
+          });
+        } else {
+          // Disable automatic PiP when not navigating
+          ExpoPip.setPictureInPictureParams({
+            autoEnterEnabled: false,
+          });
+        }
+      } catch (e) {
+        console.warn('[CommonContext] Error configuring PiP params:', e);
+      }
+    }
   }, [isNavigating]);
 
-  // Auto-enable PiP mode when application goes to background or is minimized while turn-by-turn navigation is active
+  // Auto-trigger native Android OS Picture-in-Picture on minimizing or backgrounding during active navigation
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (nextAppState) => {
       if (nextAppState === 'background' || nextAppState === 'inactive') {
-        if (isNavigatingRef.current) {
-          setIsPipMode(true);
+        if (isNavigatingRef.current && Platform.OS === 'android') {
+          try {
+            // Trigger native OS Picture-in-Picture window on phone home screen
+            ExpoPip.enterPipMode({
+              width: 16,
+              height: 9,
+            });
+          } catch (e) {
+            console.warn('[CommonContext] Error entering system PiP on minimize:', e);
+          }
         }
       }
     });
@@ -50,7 +80,7 @@ export const CommonContextProvider = ({ children }) => {
   async function getItem(key) {
     try {
       const response = await AsyncStorage.getItem(key);
-      return JSON.parse(response);
+      return safeJsonParse(response, undefined);
     } catch (error) {
       return undefined;
     }

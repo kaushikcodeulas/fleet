@@ -1,520 +1,754 @@
-import React, { useEffect } from 'react';
-import { View, Text, StyleSheet, ScrollView, TouchableOpacity, Dimensions, Alert, Platform } from 'react-native';
-import { Ionicons, MaterialCommunityIcons, FontAwesome5 } from '@expo/vector-icons';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  RefreshControl,
+  ScrollView,
+  Share,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import { FontAwesome5, Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useDispatch, useSelector } from 'react-redux';
-import { homeValue } from '../../../redux/homeSlice';
 import { useIsFocused } from '@react-navigation/native';
-import { getTripDetails, updateTripStatus } from '../../../redux/homeThunks';
-import { getCurrentGPSPosition, getDistanceInMeters, geocodeAddress } from '../../../utils/locationUtils';
-import LoadingComp from '../../../component/common/LoadingComp';
-import LottieFileView from '../../../component/common/LottieFileView';
-import ManageItem from '../../../component/trip/ManageItem';
-import ActionCardFull from '../../../component/trip/ActionCardFull';
-import ActionCard from '../../../component/trip/ActionCard';
-import ActionCardStops from '../../../component/trip/ActionCardStops';
 import { useRouter } from 'expo-router';
+import { homeValue, setOfflinePendingCount } from '../../../redux/homeSlice';
+import {
+  getAllTrips,
+  getBookedTrips,
+  getDashboardSummary,
+  getTripDetails,
+  startAssignedTrip,
+} from '../../../redux/homeThunks';
+import { sendTripLocation, updateStopStatus } from '../../../services/fleetApi';
+import { extractApiError } from '../../../services/apiClient';
+import { getCurrentGPSPosition } from '../../../utils/locationUtils';
+import { startBackgroundGpsTracking, stopBackgroundGpsTracking } from '../../../utils/backgroundLocation';
+import { DEFAULT_WEB_URL, formatShortDate } from '../../../utils/config';
+import TripCard from '../../../component/trip/TripCard';
 
-const { width } = Dimensions.get("window");
-const screenHeight = Dimensions.get("screen").height;
+export default function TripsScreen() {
+  const home = useSelector(homeValue);
+  const tripDetails = home?.tripDetails?.data;
+  const bookedTrips = home?.bookedTrips?.data || [];
+  const allTrips = home?.allTrips?.data || [];
+  const loadingActive = home?.tripDetails?.loading;
+  const loadingBooked = home?.bookedTrips?.loading;
+  const loadingHistory = home?.allTrips?.loading;
 
-export default function ManageFleetScreen() {
-  const userData = useSelector(homeValue)?.userData;
-  const tripDetails = useSelector(homeValue)?.tripDetails?.data;
-  const tripDetailsLoading = useSelector(homeValue)?.tripDetails?.loading;
-  const focus = useIsFocused();
+  const isFocused = useIsFocused();
   const dispatch = useDispatch();
-  const route = useRouter();
+  const router = useRouter();
+
+  const [tab, setTab] = useState('ACTIVE'); // 'ACTIVE' | 'BOOKED' | 'HISTORY'
+  const [refreshing, setRefreshing] = useState(false);
+  const [startingId, setStartingId] = useState(null);
+  const [updatingStopId, setUpdatingStopId] = useState(null);
+  const [gpsStatus, setGpsStatus] = useState('GPS Ready');
+
+  const loadAll = useCallback(async () => {
+    await Promise.all([
+      dispatch(getTripDetails()),
+      dispatch(getBookedTrips()),
+      dispatch(getAllTrips('ALL')),
+    ]);
+  }, [dispatch]);
 
   useEffect(() => {
-    if (focus && userData?.token) {
-      dispatch(getTripDetails(userData?.token));
+    if (isFocused) {
+      loadAll();
     }
-  }, [focus, userData?.token]);
+  }, [isFocused, loadAll]);
 
-  const handleCompleteTrip = async () => {
-    const tripId = tripDetails?.trip_id || tripDetails?.id;
-    if (!userData?.token || !tripId) return;
+  // Keep Background Foreground-Service GPS + 20s heartbeat running whenever a trip is IN_TRANSIT
+  useEffect(() => {
+    if (!tripDetails?.id || tripDetails?.status !== 'IN_TRANSIT') {
+      stopBackgroundGpsTracking();
+      return;
+    }
+    let active = true;
 
-    try {
-      // 1. Get current driver GPS position
-      const gps = await getCurrentGPSPosition();
-
-      // 2. Resolve drop location coordinates
-      let dropGeo = null;
-      if (tripDetails?.drop_in_place_id) {
-        dropGeo = await geocodeAddress("place_id:" + tripDetails.drop_in_place_id);
+    startBackgroundGpsTracking(tripDetails.id, tripDetails.tripNo).then((res) => {
+      if (active && res?.mode === 'background-active') {
+        setGpsStatus('GPS Live');
       }
-      if (!dropGeo) {
-        const isShipment = tripDetails?.trip_category === 'shipment_order';
-        const destAddr = isShipment
-          ? (tripDetails?.factory_address || tripDetails?.factory_name || tripDetails?.drop_in)
-          : (tripDetails?.drop_in || tripDetails?.route_drop_in);
-        dropGeo = await geocodeAddress(destAddr);
-      }
+    });
 
-      const radius = tripDetails?.geofence_radius || 200;
-
-      if (gps && dropGeo) {
-        const distMeters = getDistanceInMeters(
-          gps.latitude,
-          gps.longitude,
-          dropGeo.latitude,
-          dropGeo.longitude
-        );
-
-        if (distMeters != null && distMeters > radius) {
-          Alert.alert(
-            "Proximity Restricted",
-            `Cannot Complete Trip!\n\nYou must be within ${radius} meters of the drop location to complete this trip.\n\nYour current distance is ${Math.round(distMeters)} meters away.`
-          );
-          return;
+    const pushTelemetry = async () => {
+      try {
+        const gps = await getCurrentGPSPosition({ silent: true });
+        if (!gps || !active) return;
+        const res = await sendTripLocation(tripDetails.id, {
+          lat: gps.latitude,
+          lng: gps.longitude,
+          speedKmh: gps.speedKmh,
+          heading: gps.heading,
+          accuracyMeters: gps.accuracyMeters,
+        });
+        if (!active) return;
+        if (res?.queued) {
+          dispatch(setOfflinePendingCount(res.pendingCount));
+          setGpsStatus('Offline • Queued');
+        } else {
+          setGpsStatus('GPS Live');
         }
+      } catch {
+        // silent telemetry failure
       }
+    };
 
-      Alert.alert(
-        "Complete Trip",
-        `Are you sure you want to mark Trip #${tripId} as Completed?`,
-        [
-          { text: "Cancel", style: "cancel" },
-          {
-            text: "Yes, Complete Trip",
-            style: "default",
-            onPress: async () => {
-              const res = await dispatch(updateTripStatus({
-                userToken: userData.token,
-                trip_id: tripId,
-                status: 3, // Completed
-                driver_lat: gps?.latitude,
-                driver_lng: gps?.longitude
-              })).unwrap();
+    pushTelemetry();
+    const timer = setInterval(pushTelemetry, 20000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [tripDetails?.id, tripDetails?.status, dispatch]);
 
-              if (res && res.status) {
-                Alert.alert("Trip Completed", res.msg || "Trip has been completed successfully!");
-                dispatch(getTripDetails(userData.token));
-              } else {
-                Alert.alert("Notice", res?.msg || "Could not complete trip.");
-              }
-            }
-          }
-        ]
-      );
+  const onRefresh = async () => {
+    setRefreshing(true);
+    await loadAll();
+    setRefreshing(false);
+  };
+
+  const handleStopProgress = async (stop) => {
+    const nextStatus = stop.status === 'PENDING' ? 'ARRIVED' : 'COMPLETED';
+    setUpdatingStopId(stop.id);
+    try {
+      const res = await updateStopStatus(tripDetails.id, stop.id, { status: nextStatus });
+      if (res.queued) {
+        dispatch(setOfflinePendingCount(res.pendingCount));
+        Alert.alert('Saved Offline', 'Will sync automatically when back online.');
+      } else {
+        await dispatch(getTripDetails());
+      }
     } catch (err) {
-      Alert.alert("Location Error", err?.message || "Failed to verify location proximity.");
+      Alert.alert('Update Failed', extractApiError(err));
+    } finally {
+      setUpdatingStopId(null);
     }
   };
 
-  const isShipmentOrder = tripDetails?.trip_category === 'shipment_order';
-  const pickupVal = isShipmentOrder
-    ? (tripDetails?.warehouse_name || tripDetails?.pick_up || 'Warehouse Depot')
-    : (tripDetails?.pick_up || 'Pickup Station');
-  const pickupAddress = isShipmentOrder ? (tripDetails?.warehouse_address || '') : '';
+  const handleStartTrip = (trip) => {
+    Alert.alert(
+      `Start ${trip.tripNo}?`,
+      `${trip.origin} → ${trip.destination}`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Start Now',
+          onPress: async () => {
+            setStartingId(trip.id);
+            try {
+              const gps = await getCurrentGPSPosition({ silent: true });
+              await dispatch(
+                startAssignedTrip({
+                  tripId: trip.id,
+                  lat: gps?.latitude,
+                  lng: gps?.longitude,
+                })
+              ).unwrap();
+              await Promise.all([
+                dispatch(getTripDetails()),
+                dispatch(getBookedTrips()),
+                dispatch(getDashboardSummary()),
+              ]);
+              setTab('ACTIVE');
+            } catch (err) {
+              Alert.alert('Could Not Start Trip', typeof err === 'string' ? err : 'Please try again.');
+            } finally {
+              setStartingId(null);
+            }
+          },
+        },
+      ]
+    );
+  };
 
-  const dropVal = isShipmentOrder
-    ? (tripDetails?.factory_name || tripDetails?.drop_in || 'Factory Destination')
-    : (tripDetails?.drop_in || 'Destination');
-  const dropAddress = isShipmentOrder ? (tripDetails?.factory_address || '') : '';
+  const handleShareTrackingLink = async () => {
+    if (!tripDetails?.trackingToken) return;
+    const trackingUrl = `${DEFAULT_WEB_URL}/track/${tripDetails.trackingToken}`;
+    try {
+      await Share.share({
+        message: `Track Trip ${tripDetails.tripNo} live:\n${trackingUrl}`,
+        url: trackingUrl,
+      });
+    } catch {
+      // ignore cancel
+    }
+  };
+
+  const historyTrips = useMemo(() => {
+    const past = allTrips.filter((t) => t.status === 'COMPLETED' || t.status === 'CANCELLED');
+    return past.length > 0 ? past : allTrips;
+  }, [allTrips]);
 
   return (
-    <ScrollView style={styles.container} showsVerticalScrollIndicator={false}>
-      {tripDetailsLoading ? (
-        <View style={{ height: screenHeight / 1.2, justifyContent: "center", alignItems: "center" }}>
-          <LoadingComp />
-        </View>
-      ) : (
-        <>
-          {/* Top Header Row */}
-          <View style={styles.headerNavRow}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.header}>My Active Trip</Text>
-              <Text style={styles.subHeader}>Control & manage your currently started trip</Text>
-            </View>
-
-            {tripDetails && (tripDetails?.trip_id || tripDetails?.id || tripDetails?.make) ? (
-              <TouchableOpacity style={styles.topNavCompleteBtn} onPress={handleCompleteTrip}>
-                <Ionicons name="checkmark-circle" size={18} color="#FFFFFF" />
-                <Text style={styles.topNavCompleteBtnText}>Complete Trip</Text>
-              </TouchableOpacity>
-            ) : null}
+    <View style={styles.screen}>
+      {/* Simple Header */}
+      <View style={styles.topHeader}>
+        <Text style={styles.pageTitle}>My Trips</Text>
+        {tripDetails?.status === 'IN_TRANSIT' && (
+          <View style={styles.gpsPill}>
+            <View style={styles.gpsDot} />
+            <Text style={styles.gpsText}>{gpsStatus}</Text>
           </View>
+        )}
+      </View>
 
-          {/* Active Trip Overview Card */}
-          {tripDetails && (tripDetails?.trip_id || tripDetails?.id || tripDetails?.make) ? (
-            <>
-              {/* Trip ID & Status Header Card */}
-              <View style={styles.tripHeaderCard}>
-                <View style={styles.tripHeaderTop}>
-                  <View>
-                    <Text style={styles.tripIdTitle}>Trip #{tripDetails?.trip_id || tripDetails?.id}</Text>
-                    <Text style={styles.tripCategoryBadgeText}>
-                      {isShipmentOrder ? 'Shipment Order Trip' : 'Route Trip'}
+      {/* Clean 3-Segment Switcher */}
+      <View style={styles.segmentBar}>
+        <TouchableOpacity
+          style={[styles.segmentBtn, tab === 'ACTIVE' && styles.segmentBtnActive]}
+          onPress={() => setTab('ACTIVE')}
+        >
+          {tripDetails && <View style={styles.activeMiniDot} />}
+          <Text style={[styles.segmentText, tab === 'ACTIVE' && styles.segmentTextActive]}>Active</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[styles.segmentBtn, tab === 'BOOKED' && styles.segmentBtnActive]}
+          onPress={() => setTab('BOOKED')}
+        >
+          <Text style={[styles.segmentText, tab === 'BOOKED' && styles.segmentTextActive]}>
+            Booked{bookedTrips.length > 0 ? ` (${bookedTrips.length})` : ''}
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[styles.segmentBtn, tab === 'HISTORY' && styles.segmentBtnActive]}
+          onPress={() => setTab('HISTORY')}
+        >
+          <Text style={[styles.segmentText, tab === 'HISTORY' && styles.segmentTextActive]}>History</Text>
+        </TouchableOpacity>
+      </View>
+
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={['#9F2779']} />}
+      >
+        {/* ================= ACTIVE TAB ================= */}
+        {tab === 'ACTIVE' && (
+          <>
+            {loadingActive && !tripDetails ? (
+              <ActivityIndicator size="large" color="#9F2779" style={{ marginTop: 60 }} />
+            ) : tripDetails ? (
+              <View style={styles.activeCard}>
+                {/* Trip ID & Status */}
+                <View style={styles.cardTopRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.tripNoText}>{tripDetails.tripNo}</Text>
+                    <Text style={styles.metaSubText} numberOfLines={1}>
+                      {tripDetails.vehicle?.plateNumber || 'Assigned Vehicle'}
+                      {tripDetails.approxKm ? ` • ${tripDetails.approxKm} km` : ''}
+                      {tripDetails.customerName ? ` • ${tripDetails.customerName}` : ''}
                     </Text>
                   </View>
-
-                  <View style={styles.activeStatusBadge}>
-                    <View style={styles.activeDot} />
-                    <Text style={styles.activeStatusText}>Started (Active)</Text>
+                  <View style={styles.onTripPill}>
+                    <View style={styles.onTripDot} />
+                    <Text style={styles.onTripText}>On Trip</Text>
                   </View>
                 </View>
 
-                {/* Customer & Receipt Details if Shipment Order */}
-                {isShipmentOrder && (tripDetails?.customer_name || tripDetails?.delivery_receipt_no || tripDetails?.shipment_order_no) ? (
-                  <View style={styles.shipmentMetaBox}>
-                    {tripDetails?.customer_name ? (
-                      <View style={styles.metaCol}>
-                        <Text style={styles.metaLabel}>Customer</Text>
-                        <Text style={styles.metaValue}>{tripDetails.customer_name}</Text>
-                      </View>
-                    ) : null}
-
-                    {tripDetails?.delivery_receipt_no ? (
-                      <View style={styles.metaCol}>
-                        <Text style={styles.metaLabel}>Delivery Receipt</Text>
-                        <Text style={styles.metaValueMono}>{tripDetails.delivery_receipt_no}</Text>
-                      </View>
-                    ) : null}
-
-                    {tripDetails?.shipment_order_no ? (
-                      <View style={styles.metaCol}>
-                        <Text style={styles.metaLabel}>Shipment Order</Text>
-                        <Text style={styles.metaValueMono}>{tripDetails.shipment_order_no}</Text>
-                      </View>
-                    ) : null}
+                {/* Clean Route Timeline */}
+                <View style={styles.timelineBox}>
+                  {/* Origin */}
+                  <View style={styles.stopRow}>
+                    <View style={styles.dotCol}>
+                      <View style={[styles.routeDot, { backgroundColor: '#16A34A' }]} />
+                      <View style={styles.routeLine} />
+                    </View>
+                    <View style={styles.stopInfo}>
+                      <Text style={styles.stopLabel}>PICKUP</Text>
+                      <Text style={styles.stopTitle}>{tripDetails.origin}</Text>
+                      {tripDetails.originAddress ? (
+                        <Text style={styles.stopAddress} numberOfLines={1}>
+                          {tripDetails.originAddress}
+                        </Text>
+                      ) : null}
+                    </View>
                   </View>
-                ) : null}
-              </View>
 
-              {/* Fleet Overview Card */}
-              <View style={styles.overviewCard}>
-                <MaterialCommunityIcons name="truck-check" size={38} color="#fff" />
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.vehicleText}>{tripDetails?.make || 'Assigned Vehicle'} – {tripDetails?.license_plate || 'N/A'}</Text>
-                  <Text style={styles.vehicleSubText}>
-                    Type: {tripDetails?.vehicle_type || 'Commercial Fleet'} {tripDetails?.fuel_type ? `• ${tripDetails.fuel_type}` : ''}
-                  </Text>
-                  {tripDetails?.current_mileage ? (
-                    <Text style={styles.vehicleSubTextMini}>
-                      Odometer: {tripDetails.current_mileage} km {tripDetails?.vin ? `• VIN: ${tripDetails.vin}` : ''}
-                    </Text>
-                  ) : null}
-                </View>
-              </View>
-
-              {/* Action & Location Grid */}
-              <View style={styles.actionGrid}>
-                <ActionCardFull
-                  icon="map-marker-alt"
-                  label={isShipmentOrder ? "Warehouse (Origin)" : "Pickup Location"}
-                  value={pickupVal}
-                  address={pickupAddress}
-                  color="#2ecc71"
-                />
-
-                <View style={{ width: "100%", justifyContent: "flex-end", alignItems: "flex-end" }}>
-                  {tripDetails?.stops?.map((element, index) => {
+                  {/* Intermediate Stops */}
+                  {(tripDetails.stops || []).map((stop, idx) => {
+                    const done = stop.status === 'COMPLETED';
+                    const arrived = stop.status === 'ARRIVED';
                     return (
-                      <ActionCardStops
-                        icon="map-marker-alt"
-                        label={"Stop Location " + (index + 1)}
-                        value={element?.stop_name}
-                        color="#ffbb00"
-                        uniqueKey={index}
-                        key={index}
-                      />
+                      <View key={stop.id} style={styles.stopRow}>
+                        <View style={styles.dotCol}>
+                          <View
+                            style={[
+                              styles.routeDot,
+                              { backgroundColor: done ? '#16A34A' : '#F59E0B' },
+                            ]}
+                          />
+                          <View style={styles.routeLine} />
+                        </View>
+                        <View style={styles.stopInfoRow}>
+                          <View style={{ flex: 1 }}>
+                            <Text style={styles.stopLabel}>STOP {idx + 1}</Text>
+                            <Text style={styles.stopTitle}>{stop.stopName}</Text>
+                          </View>
+                          {done ? (
+                            <View style={styles.doneBadge}>
+                              <Ionicons name="checkmark-circle" size={16} color="#16A34A" />
+                              <Text style={styles.doneBadgeText}>Done</Text>
+                            </View>
+                          ) : (
+                            <TouchableOpacity
+                              style={[styles.stopBtn, arrived && { backgroundColor: '#16A34A' }]}
+                              disabled={updatingStopId === stop.id}
+                              onPress={() => handleStopProgress(stop)}
+                            >
+                              {updatingStopId === stop.id ? (
+                                <ActivityIndicator size="small" color="#FFFFFF" />
+                              ) : (
+                                <Text style={styles.stopBtnText}>
+                                  {arrived ? 'Mark Done' : 'Arrived'}
+                                </Text>
+                              )}
+                            </TouchableOpacity>
+                          )}
+                        </View>
+                      </View>
                     );
                   })}
+
+                  {/* Destination */}
+                  <View style={styles.stopRow}>
+                    <View style={styles.dotCol}>
+                      <Ionicons name="location-sharp" size={16} color="#DC2626" />
+                    </View>
+                    <View style={styles.stopInfo}>
+                      <Text style={styles.stopLabel}>DROP-OFF</Text>
+                      <Text style={styles.stopTitle}>{tripDetails.destination}</Text>
+                      {tripDetails.destinationAddress ? (
+                        <Text style={styles.stopAddress} numberOfLines={1}>
+                          {tripDetails.destinationAddress}
+                        </Text>
+                      ) : null}
+                    </View>
+                  </View>
                 </View>
 
-                <ActionCardFull
-                  icon="map-marker-alt"
-                  label={isShipmentOrder ? "Factory (Destination)" : "Drop Location"}
-                  value={dropVal}
-                  address={dropAddress}
-                  color="#ff0000"
-                />
-
-                {/* View Route on Map Button */}
+                {/* Two Big Primary Driver Actions */}
                 <TouchableOpacity
-                  onPress={() => {
-                    route.push({
+                  style={styles.primaryMapBtn}
+                  onPress={() =>
+                    router.push({
                       pathname: '/screens/ViewMap',
-                      params: { data: JSON.stringify(tripDetails) }
-                    });
-                  }}
-                  style={styles.viewMapBtn}
+                      params: { data: JSON.stringify(tripDetails) },
+                    })
+                  }
                 >
-                  <FontAwesome5 name="map-marked-alt" size={20} color="#fff" />
-                  <Text style={styles.viewmapText}>View Route on Map</Text>
+                  <Ionicons name="navigate" size={20} color="#FFFFFF" />
+                  <Text style={styles.primaryBtnText}>Navigate on Map</Text>
                 </TouchableOpacity>
 
-                <ActionCard
-                  icon="gas-pump"
-                  label="Estimate Fuel"
-                  value={(tripDetails?.fuel_consump || '0') + " L"}
-                  color="#f39c12"
-                />
-                <ActionCard
-                  icon="road"
-                  label="Estimate Distance"
-                  value={(tripDetails?.approx_km || '0') + " km"}
-                  color="#9b59b6"
-                />
+                <TouchableOpacity
+                  style={styles.primaryFinishBtn}
+                  onPress={() =>
+                    router.push({
+                      pathname: '/screens/PodComplete',
+                      params: { tripId: tripDetails.id, data: JSON.stringify(tripDetails) },
+                    })
+                  }
+                >
+                  <Ionicons name="checkmark-done-circle" size={20} color="#FFFFFF" />
+                  <Text style={styles.primaryBtnText}>Finish Delivery (e-POD)</Text>
+                </TouchableOpacity>
+
+                {/* Simple Utility Chips */}
+                <View style={styles.chipRow}>
+                  <TouchableOpacity style={styles.chip} onPress={() => router.push('/screens/Activity')}>
+                    <FontAwesome5 name="gas-pump" size={13} color="#D97706" />
+                    <Text style={styles.chipText}>Fuel / Bill</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity style={styles.chip} onPress={() => router.push('/screens/Report')}>
+                    <Ionicons name="warning" size={14} color="#DC2626" />
+                    <Text style={styles.chipText}>Problem</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={styles.chip}
+                    onPress={() =>
+                      router.push({
+                        pathname: '/screens/PreTripDvir',
+                        params: { tripId: tripDetails.id, tripNo: tripDetails.tripNo },
+                      })
+                    }
+                  >
+                    <MaterialCommunityIcons
+                      name="clipboard-check-outline"
+                      size={15}
+                      color={tripDetails.dvirCompleted ? '#16A34A' : '#EA580C'}
+                    />
+                    <Text style={styles.chipText}>Safety Check</Text>
+                  </TouchableOpacity>
+
+                  {tripDetails.trackingToken && (
+                    <TouchableOpacity style={styles.chip} onPress={handleShareTrackingLink}>
+                      <Ionicons name="share-social" size={14} color="#4F46E5" />
+                      <Text style={styles.chipText}>Share</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
               </View>
-            </>
-          ) : (
-            /* Animated Lottie View when NO Trip is Started */
-            <View style={styles.noTripAnimatedBox}>
-              <LottieFileView
-                file={require('../../../assets/lottiefiles/nodata.json')}
-                title="No Trip Currently Started"
-                message="You currently have no trip in 'Started' status. Check your assigned Booked Trips below to start a trip."
-                width={260}
-                height={190}
-              />
-              <TouchableOpacity
-                style={styles.refreshStatusBtn}
-                onPress={() => dispatch(getTripDetails(userData?.token))}
-              >
-                <Ionicons name="refresh" size={18} color="#fff" />
-                <Text style={styles.refreshStatusBtnText}>Check for Active Started Trip</Text>
-              </TouchableOpacity>
-            </View>
-          )}
+            ) : (
+              <View style={styles.emptyCard}>
+                <Ionicons name="car-outline" size={44} color="#94A3B8" />
+                <Text style={styles.emptyTitle}>No Active Trip</Text>
+                <Text style={styles.emptySub}>
+                  {bookedTrips.length > 0
+                    ? `You have ${bookedTrips.length} booked trip${bookedTrips.length > 1 ? 's' : ''} ready to start.`
+                    : 'Pull down to check for newly assigned trips.'}
+                </Text>
+                {bookedTrips.length > 0 && (
+                  <TouchableOpacity style={styles.emptyBtn} onPress={() => setTab('BOOKED')}>
+                    <Text style={styles.emptyBtnText}>View Booked Trips</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            )}
+          </>
+        )}
 
-          {/* Management Options */}
-          <Text style={styles.sectionTitle}>Trip Management</Text>
+        {/* ================= BOOKED TAB ================= */}
+        {tab === 'BOOKED' && (
+          <>
+            {loadingBooked && bookedTrips.length === 0 ? (
+              <ActivityIndicator size="large" color="#9F2779" style={{ marginTop: 60 }} />
+            ) : bookedTrips.length === 0 ? (
+              <View style={styles.emptyCard}>
+                <Ionicons name="calendar-outline" size={44} color="#94A3B8" />
+                <Text style={styles.emptyTitle}>No Booked Trips</Text>
+                <Text style={styles.emptySub}>New scheduled trips from dispatch will appear here.</Text>
+              </View>
+            ) : (
+              bookedTrips.map((trip) => (
+                <View key={trip.id} style={styles.bookedCard}>
+                  <View style={styles.cardTopRow}>
+                    <Text style={styles.tripNoText}>{trip.tripNo}</Text>
+                    <Text style={styles.dateBadge}>
+                      {formatShortDate(trip.scheduledAt || trip.createdAt)}
+                    </Text>
+                  </View>
 
-          <ManageItem
-            icon="calendar-check"
-            title="Assigned Booked Trips"
-            subtitle="View assigned upcoming & booked trips"
-            target="/screens/BookedTrips"
-          />
-          <ManageItem
-            icon="clipboard-check"
-            title="Trip History"
-            subtitle="View all past and completed trips"
-            target="/screens/AllTrips"
-          />
-          <ManageItem
-            icon="file-alt"
-            title="Activity"
-            subtitle="Log expenses and trip activities"
-            target="/screens/Activity"
-          />
-          <ManageItem
-            icon="exclamation-triangle"
-            title="Report Issue"
-            subtitle="Report vehicle or route breakdown issues"
-            target="/screens/Report"
-            last={true}
-          />
-        </>
-      )}
-    </ScrollView>
+                  <View style={styles.compactRoute}>
+                    <View style={styles.compactRow}>
+                      <View style={[styles.smallDot, { backgroundColor: '#16A34A' }]} />
+                      <Text style={styles.compactPlace} numberOfLines={1}>
+                        {trip.origin}
+                      </Text>
+                    </View>
+                    <View style={styles.compactRow}>
+                      <Ionicons name="location-sharp" size={14} color="#DC2626" />
+                      <Text style={styles.compactPlace} numberOfLines={1}>
+                        {trip.destination}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <Text style={styles.metaSubText}>
+                    {trip.approxKm ? `${trip.approxKm} km` : 'Distance TBD'}
+                    {trip.vehicle?.plateNumber ? ` • ${trip.vehicle.plateNumber}` : ''}
+                    {trip.stops?.length ? ` • ${trip.stops.length} stop${trip.stops.length > 1 ? 's' : ''}` : ''}
+                  </Text>
+
+                  <View style={styles.bookedBtnRow}>
+                    <TouchableOpacity
+                      style={styles.mapOutlineBtn}
+                      onPress={() =>
+                        router.push({
+                          pathname: '/screens/ViewMap',
+                          params: { data: JSON.stringify(trip) },
+                        })
+                      }
+                    >
+                      <Ionicons name="map-outline" size={17} color="#0F172A" />
+                      <Text style={styles.mapOutlineText}>Map</Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={styles.startGreenBtn}
+                      disabled={startingId === trip.id}
+                      onPress={() => handleStartTrip(trip)}
+                    >
+                      {startingId === trip.id ? (
+                        <ActivityIndicator size="small" color="#FFFFFF" />
+                      ) : (
+                        <>
+                          <Ionicons name="play" size={17} color="#FFFFFF" />
+                          <Text style={styles.startGreenText}>Start Trip</Text>
+                        </>
+                      )}
+                    </TouchableOpacity>
+                  </View>
+
+                  {!trip.dvirCompleted && (
+                    <TouchableOpacity
+                      style={styles.dvirLinkRow}
+                      onPress={() =>
+                        router.push({
+                          pathname: '/screens/PreTripDvir',
+                          params: { tripId: trip.id, tripNo: trip.tripNo },
+                        })
+                      }
+                    >
+                      <MaterialCommunityIcons name="clipboard-check-outline" size={15} color="#4F46E5" />
+                      <Text style={styles.dvirLinkText}>Do Pre-Trip Safety Check (Optional)</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              ))
+            )}
+          </>
+        )}
+
+        {/* ================= HISTORY TAB ================= */}
+        {tab === 'HISTORY' && (
+          <>
+            {loadingHistory && historyTrips.length === 0 ? (
+              <ActivityIndicator size="large" color="#9F2779" style={{ marginTop: 60 }} />
+            ) : historyTrips.length === 0 ? (
+              <View style={styles.emptyCard}>
+                <Ionicons name="time-outline" size={44} color="#94A3B8" />
+                <Text style={styles.emptyTitle}>No Past Trips</Text>
+                <Text style={styles.emptySub}>Your completed deliveries will appear here.</Text>
+              </View>
+            ) : (
+              historyTrips.map((trip) => <TripCard key={trip.id} item={trip} />)
+            )}
+          </>
+        )}
+      </ScrollView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#f4f6f8',
-    padding: 16
-  },
-  headerNavRow: {
+  screen: { flex: 1, backgroundColor: '#F4F6F8' },
+  topHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 16,
+    paddingHorizontal: 16,
+    paddingTop: 14,
+    paddingBottom: 10,
+    backgroundColor: '#FFFFFF',
   },
-  header: {
-    fontSize: 26,
-    fontWeight: '700',
-    color: '#2c3e50',
-  },
-  subHeader: {
-    fontSize: 14,
-    color: '#7f8c8d',
-    marginTop: 2,
-  },
-  topNavCompleteBtn: {
+  pageTitle: { fontSize: 22, fontWeight: '800', color: '#0F172A' },
+  gpsPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#16A34A',
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 20,
     gap: 6,
-    elevation: 3,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.15,
-    shadowRadius: 4,
+    backgroundColor: '#ECFDF5',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 99,
   },
-  topNavCompleteBtnText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#FFFFFF',
-  },
+  gpsDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#16A34A' },
+  gpsText: { fontSize: 12, fontWeight: '700', color: '#15803D' },
 
-  // Trip Header Card
-  tripHeaderCard: {
+  segmentBar: {
+    flexDirection: 'row',
+    backgroundColor: '#FFFFFF',
+    paddingHorizontal: 16,
+    paddingBottom: 12,
+    gap: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: '#E2E8F0',
+  },
+  segmentBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: '#F1F5F9',
+  },
+  segmentBtnActive: { backgroundColor: '#9F2779' },
+  segmentText: { fontSize: 13, fontWeight: '700', color: '#475569' },
+  segmentTextActive: { color: '#FFFFFF' },
+  activeMiniDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: '#4ADE80' },
+
+  scroll: { flex: 1 },
+  scrollContent: { padding: 16, paddingBottom: 40 },
+
+  activeCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 20,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    elevation: 2,
+  },
+  cardTopRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 },
+  tripNoText: { fontSize: 18, fontWeight: '800', color: '#0F172A' },
+  metaSubText: { fontSize: 12, color: '#64748B', marginTop: 2, fontWeight: '500' },
+  onTripPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#DCFCE7',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 99,
+  },
+  onTripDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: '#16A34A' },
+  onTripText: { fontSize: 12, fontWeight: '800', color: '#15803D' },
+
+  timelineBox: {
+    backgroundColor: '#F8FAFC',
+    borderRadius: 14,
+    padding: 14,
+    marginBottom: 16,
+    borderWidth: 1,
+    borderColor: '#F1F5F9',
+  },
+  stopRow: { flexDirection: 'row', alignItems: 'stretch' },
+  dotCol: { width: 22, alignItems: 'center' },
+  routeDot: { width: 11, height: 11, borderRadius: 6, marginTop: 4 },
+  routeLine: { width: 2, flex: 1, backgroundColor: '#CBD5E1', marginVertical: 4, minHeight: 22 },
+  stopInfo: { flex: 1, paddingLeft: 10, paddingBottom: 14 },
+  stopInfoRow: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingLeft: 10,
+    paddingBottom: 14,
+  },
+  stopLabel: { fontSize: 10, fontWeight: '800', color: '#64748B', letterSpacing: 0.5 },
+  stopTitle: { fontSize: 15, fontWeight: '700', color: '#0F172A', marginTop: 1 },
+  stopAddress: { fontSize: 12, color: '#64748B', marginTop: 1 },
+  stopBtn: {
+    backgroundColor: '#0284C7',
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 10,
+  },
+  stopBtnText: { color: '#FFFFFF', fontSize: 12, fontWeight: '700' },
+  doneBadge: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+  doneBadgeText: { fontSize: 12, fontWeight: '700', color: '#16A34A' },
+
+  primaryMapBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    backgroundColor: '#9F2779',
+    paddingVertical: 15,
+    borderRadius: 14,
+    marginBottom: 10,
+    elevation: 2,
+  },
+  primaryFinishBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    backgroundColor: '#16A34A',
+    paddingVertical: 15,
+    borderRadius: 14,
+    marginBottom: 14,
+    elevation: 2,
+  },
+  primaryBtnText: { color: '#FFFFFF', fontSize: 15, fontWeight: '800' },
+
+  chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  chip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#F1F5F9',
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 10,
+  },
+  chipText: { fontSize: 12, fontWeight: '700', color: '#1E293B' },
+
+  emptyCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 20,
+    padding: 32,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    marginTop: 12,
+  },
+  emptyTitle: { fontSize: 18, fontWeight: '800', color: '#0F172A', marginTop: 12 },
+  emptySub: { fontSize: 13, color: '#64748B', textAlign: 'center', marginTop: 6, lineHeight: 19 },
+  emptyBtn: {
+    marginTop: 16,
+    backgroundColor: '#9F2779',
+    paddingHorizontal: 20,
+    paddingVertical: 12,
+    borderRadius: 12,
+  },
+  emptyBtnText: { color: '#FFFFFF', fontWeight: '700', fontSize: 14 },
+
+  bookedCard: {
     backgroundColor: '#FFFFFF',
     borderRadius: 18,
     padding: 16,
     marginBottom: 14,
     borderWidth: 1,
     borderColor: '#E2E8F0',
-    shadowColor: '#0F172A',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.05,
-    shadowRadius: 8,
     elevation: 2,
   },
-  tripHeaderTop: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  tripIdTitle: {
-    fontSize: 20,
-    fontWeight: '800',
-    color: '#0F172A',
-  },
-  tripCategoryBadgeText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: '#0284C7',
-    marginTop: 2,
-  },
-  activeStatusBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#DCFCE7',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 20,
-    gap: 6,
-  },
-  activeDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: '#16A34A',
-  },
-  activeStatusText: {
+  dateBadge: {
     fontSize: 12,
     fontWeight: '700',
-    color: '#15803D',
+    color: '#4F46E5',
+    backgroundColor: '#EEF2FF',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 8,
   },
-  shipmentMetaBox: {
+  compactRoute: { gap: 8, marginBottom: 10 },
+  compactRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  smallDot: { width: 10, height: 10, borderRadius: 5, marginLeft: 2 },
+  compactPlace: { flex: 1, fontSize: 15, fontWeight: '700', color: '#0F172A' },
+  bookedBtnRow: { flexDirection: 'row', gap: 10, marginTop: 14 },
+  mapOutlineBtn: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingHorizontal: 18,
+    paddingVertical: 13,
+    borderRadius: 12,
+    backgroundColor: '#F1F5F9',
+  },
+  mapOutlineText: { fontSize: 14, fontWeight: '700', color: '#0F172A' },
+  startGreenBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 13,
+    borderRadius: 12,
+    backgroundColor: '#16A34A',
+  },
+  startGreenText: { fontSize: 15, fontWeight: '800', color: '#FFFFFF' },
+  dvirLinkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
     marginTop: 12,
     paddingTop: 10,
     borderTopWidth: 1,
     borderTopColor: '#F1F5F9',
-    gap: 12,
   },
-  metaCol: {
-    flex: 1,
-    minWidth: 110,
-  },
-  metaLabel: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: '#64748B',
-    textTransform: 'uppercase',
-  },
-  metaValue: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#0F172A',
-    marginTop: 2,
-  },
-  metaValueMono: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#0284C7',
-    fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace',
-    marginTop: 2,
-  },
-
-  overviewCard: {
-    backgroundColor: '#2c3e50',
-    borderRadius: 18,
-    padding: 18,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 14,
-    marginBottom: 20,
-  },
-  vehicleText: {
-    color: '#fff',
-    fontSize: 18,
-    fontWeight: '700',
-  },
-  vehicleSubText: {
-    color: '#bdc3c7',
-    fontSize: 13,
-    marginTop: 2,
-  },
-  vehicleSubTextMini: {
-    color: '#94a3b8',
-    fontSize: 11,
-    marginTop: 2,
-  },
-  sectionTitle: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#2c3e50',
-    marginTop: 10,
-    marginBottom: 12,
-  },
-  actionGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    marginBottom: 20,
-    alignItems: "flex-end"
-  },
-  viewMapBtn: {
-    width: "100%",
-    padding: 14,
-    marginBottom: 16,
-    backgroundColor: "#9f2779",
-    elevation: 4,
-    borderRadius: 14,
-    flexDirection: "row",
-    justifyContent: "center",
-    alignItems: "center",
-    gap: 10
-  },
-  viewmapText: {
-    fontSize: 15,
-    fontWeight: "700",
-    color: "#fff"
-  },
-  noTripAnimatedBox: {
-    backgroundColor: '#fff',
-    borderRadius: 20,
-    padding: 20,
-    marginBottom: 20,
-    alignItems: 'center',
-    elevation: 2,
-  },
-  refreshStatusBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#0284C7',
-    paddingHorizontal: 18,
-    paddingVertical: 10,
-    borderRadius: 12,
-    gap: 8,
-    marginTop: 12,
-  },
-  refreshStatusBtnText: {
-    color: '#fff',
-    fontWeight: '700',
-    fontSize: 13,
-  },
+  dvirLinkText: { fontSize: 12, fontWeight: '700', color: '#4F46E5' },
 });

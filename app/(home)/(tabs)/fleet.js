@@ -1,407 +1,278 @@
-import React, { useEffect, useState } from 'react';
-import { View, Text, StyleSheet, ScrollView, Dimensions } from 'react-native';
-import { Ionicons, MaterialIcons, FontAwesome5, MaterialCommunityIcons } from '@expo/vector-icons';
-import { homeValue } from '../../../redux/homeSlice';
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  ActivityIndicator,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useDispatch, useSelector } from 'react-redux';
-import { getFleetDetails } from '../../../redux/homeThunks';
 import { useIsFocused } from '@react-navigation/native';
-import LoadingComp from '../../../component/common/LoadingComp';
+import { useRouter } from 'expo-router';
+import { homeValue } from '../../../redux/homeSlice';
+import { getFleetDetails } from '../../../redux/homeThunks';
+import { formatShortDate } from '../../../utils/config';
 
-const screenHeight = Dimensions.get("screen").height
-const screenWidth = Dimensions.get("screen").width
+function getDocBadge(dateVal) {
+  if (!dateVal) return { text: 'Not Set', color: '#64748B', bg: '#F1F5F9' };
+  const days = Math.ceil((new Date(dateVal).getTime() - Date.now()) / 86_400_000);
+  if (days < 0) return { text: 'Expired', color: '#B91C1C', bg: '#FEE2E2' };
+  if (days <= 30) return { text: `${days}d left`, color: '#B45309', bg: '#FEF3C7' };
+  return { text: `Valid • ${formatShortDate(dateVal)}`, color: '#15803D', bg: '#DCFCE7' };
+}
 
-const fleet = () => {
-  const userData = useSelector(homeValue)?.userData;
+export default function VehicleScreen() {
   const fleetDetails = useSelector(homeValue)?.fleetDetails?.data;
-  const fleetDetailsLoading = useSelector(homeValue)?.fleetDetails?.loading;
-  const focus = useIsFocused();
+  const fleetLoading = useSelector(homeValue)?.fleetDetails?.loading;
+  const isFocused = useIsFocused();
   const dispatch = useDispatch();
+  const router = useRouter();
+  const [refreshing, setRefreshing] = useState(false);
 
+  const loadVehicle = useCallback(async () => {
+    await dispatch(getFleetDetails());
+  }, [dispatch]);
 
   useEffect(() => {
-    if (!fleetDetails) {
-      dispatch(getFleetDetails(userData?.token))
-    }
-    // console.log(fleetDetails)
-  }, [focus])
+    if (isFocused) loadVehicle();
+  }, [isFocused, loadVehicle]);
 
- 
+  const onRefresh = async () => {
+    setRefreshing(true);
+    await loadVehicle();
+    setRefreshing(false);
+  };
+
+  const docs = [
+    { label: 'Insurance', badge: getDocBadge(fleetDetails?.insuranceExpiry) },
+    { label: 'Road Tax', badge: getDocBadge(fleetDetails?.roadTaxExpiry) },
+    { label: 'Fitness', badge: getDocBadge(fleetDetails?.fitnessExpiry) },
+    { label: 'Permit', badge: getDocBadge(fleetDetails?.permitExpiry) },
+  ];
 
   return (
-    <ScrollView style={styles.container} showsVerticalScrollIndicator={false}  contentContainerStyle={{ paddingBottom: 50 }}>
-      {fleetDetailsLoading ?
-        <View style={{height: screenHeight/1.2, justifyContent: "center", alignContent: "center"}}>
-          <LoadingComp />
+    <ScrollView
+      style={styles.container}
+      contentContainerStyle={styles.content}
+      showsVerticalScrollIndicator={false}
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={['#9F2779']} />}
+    >
+      <Text style={styles.pageTitle}>My Vehicle</Text>
+
+      {fleetLoading && !fleetDetails ? (
+        <ActivityIndicator size="large" color="#9F2779" style={{ marginTop: 60 }} />
+      ) : !fleetDetails ? (
+        <View style={styles.emptyCard}>
+          <MaterialCommunityIcons name="truck-outline" size={48} color="#94A3B8" />
+          <Text style={styles.emptyTitle}>No Vehicle Assigned</Text>
+          <Text style={styles.emptySub}>Your assigned truck or van will appear here once dispatch links it to you.</Text>
         </View>
-        :
+      ) : (
         <>
-          {/* Header */}
-          <Text style={styles.header}>My Fleet</Text>
-          <Text style={styles.subHeader}>Vehicle assigned to you</Text>
-
-          {/* Vehicle Card */}
-          <View style={styles.vehicleCard}>
-            <View style={styles.vehicleTop}>
-              <MaterialCommunityIcons name="truck-fast" size={42} color="#fff" />
-              <View>
-                <Text style={styles.vehicleName}>{fleetDetails?.make} – {fleetDetails?.license_plate}</Text>
-                <Text style={styles.vehicleType}>{fleetDetails?.vehicle_type} • {fleetDetails?.fuel_type}</Text>
+          {/* Clean Vehicle Hero Card */}
+          <View style={styles.heroCard}>
+            <View style={styles.heroTop}>
+              <View style={styles.iconWrap}>
+                <MaterialCommunityIcons name="truck" size={30} color="#FFFFFF" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.plateText}>{fleetDetails.plateNumber}</Text>
+                <Text style={styles.modelText}>
+                  {fleetDetails.make || fleetDetails.vehicleType} {fleetDetails.model || ''}
+                </Text>
+              </View>
+              <View style={styles.statusPill}>
+                <View style={styles.statusDot} />
+                <Text style={styles.statusText}>
+                  {String(fleetDetails.status || 'READY').replace(/_/g, ' ')}
+                </Text>
               </View>
             </View>
 
-            <View style={styles.statusRow}>
-              <View style={styles.statusBadge}>
-                <Ionicons name="radio-button-on" size={12} color="#2ecc71" />
-                <Text style={styles.statusText}> Active</Text>
+            <View style={styles.heroFooter}>
+              <View style={styles.heroStat}>
+                <Text style={styles.heroStatLabel}>Odometer</Text>
+                <Text style={styles.heroStatVal}>
+                  {Number(fleetDetails.currentMileageKm || 0).toLocaleString()} km
+                </Text>
+              </View>
+              <View style={styles.heroDivider} />
+              <View style={styles.heroStat}>
+                <Text style={styles.heroStatLabel}>Fuel Type</Text>
+                <Text style={styles.heroStatVal}>{fleetDetails.fuelType || 'DIESEL'}</Text>
+              </View>
+              <View style={styles.heroDivider} />
+              <View style={styles.heroStat}>
+                <Text style={styles.heroStatLabel}>Capacity</Text>
+                <Text style={styles.heroStatVal}>
+                  {fleetDetails.capacityKg ? `${fleetDetails.capacityKg} kg` : 'Standard'}
+                </Text>
               </View>
             </View>
           </View>
 
-          {/* Stats */}
-          <View style={styles.statsRow}>
-            <View style={styles.statBox}>
-              <Ionicons name="speedometer-outline" size={26} color="#16a34a" />
-              <Text style={styles.statValue}>{fleetDetails?.current_mileage} km/l</Text>
-              <Text style={styles.statLabel}>Mileage</Text>
-            </View>
-
-            <View style={styles.statBox}>
-              <Ionicons name="navigate" size={26} color="#2563eb" />
-              <Text style={styles.statValue}>{fleetDetails?.totalKm ?? '0'} km</Text>
-              <Text style={styles.statLabel}>Total Trip</Text>
-            </View>
-
-            <View style={styles.statBox}>
-              <MaterialIcons name="schedule" size={26} color="#f59e0b" />
-              <Text style={styles.statValue}>{fleetDetails?.totalHour ?? '00'}h {fleetDetails?.totalMin ?? '00'}m</Text>
-              <Text style={styles.statLabel}>Running</Text>
-            </View>
-          </View>
-
-          {/* Fuel Graphic */}
-          {/* <View style={styles.graphCard}>
-            <Text style={styles.cardTitle}>Fuel Level</Text>
-
-            <View style={styles.fuelRow}>
-              <Ionicons name="battery-half" size={26} color="#16a34a" />
-              <View style={styles.fuelBar}>
-                <View style={styles.fuelFill} />
+          {/* Vehicle Documents */}
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>Vehicle Papers</Text>
+            {docs.map((item, index) => (
+              <View
+                key={item.label}
+                style={[styles.row, index === docs.length - 1 && styles.lastRow]}
+              >
+                <Text style={styles.rowLabel}>{item.label}</Text>
+                <View style={[styles.badge, { backgroundColor: item.badge.bg }]}>
+                  <Text style={[styles.badgeText, { color: item.badge.color }]}>
+                    {item.badge.text}
+                  </Text>
+                </View>
               </View>
-              <Text style={styles.percent}>65%</Text>
-            </View>
-          </View> */}
-
-          <View style={{flexDirection: "row", gap: 5}}>
-            <View style={[styles.tripCard, {width: "49%"}]}>
-              <Text style={styles.tripTitle}>Road Tax Validity</Text>
-              <View style={styles.tripRow}>
-                <FontAwesome5 name="calendar-alt" size={14} color="#e67e22" />
-                <Text style={styles.tripText}>{fleetDetails?.road_tax_date ?? 'N/A'}</Text>
-              </View>
-            </View> 
-            <View style={[styles.tripCard, {width: "49%"}]}>
-              <Text style={styles.tripTitle}>Insurance Validity</Text>
-              <View style={styles.tripRow}>
-                <FontAwesome5 name="calendar-alt" size={14} color="#e67e22" />
-                <Text style={styles.tripText}>{fleetDetails?.insurance_date ?? 'N/A'}</Text>
-              </View>
-            </View>
-          </View>
-          {/* Trip Summary */}
-          <View style={styles.tripCard}>
-            <Text style={styles.tripTitle}>Fleet Information</Text>
-
-            <View style={styles.tripRow}>
-              <FontAwesome5 name="truck" size={14} color="#e67e22" />
-              <Text style={styles.tripText}>Vehicle ID: {fleetDetails?.vin ?? 'N/A'}</Text>
-            </View>
-
-            <View style={styles.tripRow}>
-              <MaterialCommunityIcons name="engine" size={14} color="#e67e22"  />
-              <Text style={styles.tripText}>Engine Number: {fleetDetails?.engine_number ?? 'N/A'}</Text>
-            </View>
-
-            <View style={styles.tripRow}>
-              <FontAwesome5 name="gas-pump" size={14} color="#e74c3c" />
-              <Text style={styles.tripText}>Current Mileage: {fleetDetails?.current_mileage ?? 0}/km</Text>
-            </View>
-
-            <View style={styles.tripRow}>
-              <MaterialIcons name="precision-manufacturing" size={14} color="#e74c3c"  />
-              <Text style={styles.tripText}>Manufacture: {fleetDetails?.year_date ?? 'N/A'}</Text>
-            </View>
+            ))}
           </View>
 
-          {/* Alerts */}
-          {/* <View style={styles.alertCard}>
-            <Ionicons name="warning" size={22} color="#dc2626" />
-            <Text style={styles.alertText}>
-              Maintenance due in next 500 km
-            </Text>
-          </View> */}
+          {/* Service Due (only if present) */}
+          {fleetDetails.maintenancePlans?.length > 0 && (
+            <View style={styles.card}>
+              <Text style={styles.cardTitle}>Service Due</Text>
+              {fleetDetails.maintenancePlans.map((plan, index) => {
+                const isOverdue = plan.dueStatus === 'OVERDUE';
+                const isDueSoon = plan.dueStatus === 'DUE_SOON';
+                const bg = isOverdue ? '#FEE2E2' : isDueSoon ? '#FEF3C7' : '#DCFCE7';
+                const color = isOverdue ? '#B91C1C' : isDueSoon ? '#B45309' : '#15803D';
+                return (
+                  <View
+                    key={plan.id}
+                    style={[
+                      styles.row,
+                      index === fleetDetails.maintenancePlans.length - 1 && styles.lastRow,
+                    ]}
+                  >
+                    <View style={{ flex: 1, paddingRight: 10 }}>
+                      <Text style={styles.rowLabel}>{plan.title}</Text>
+                      <Text style={styles.rowSub}>At {Number(plan.nextDueKm || 0).toLocaleString()} km</Text>
+                    </View>
+                    <View style={[styles.badge, { backgroundColor: bg }]}>
+                      <Text style={[styles.badgeText, { color }]}>
+                        {isOverdue
+                          ? `Overdue ${Math.abs(plan.remainingKm)} km`
+                          : `${plan.remainingKm} km left`}
+                      </Text>
+                    </View>
+                  </View>
+                );
+              })}
+            </View>
+          )}
 
-          {/* Actions */}
-          {/* <View style={styles.actionRow}>
-          <View style={styles.actionBtn}>
-            <Ionicons name="location" size={20} color="#fff" />
-            <Text style={styles.actionText}>Live Track</Text>
-          </View>
-
-          <View style={[styles.actionBtn, { backgroundColor: '#16a34a' }]}>
-            <Ionicons name="call" size={20} color="#fff" />
-            <Text style={styles.actionText}>Call Driver</Text>
-          </View>
-        </View> */}
-        </>}
+          {/* Simple Action */}
+          <TouchableOpacity
+            style={styles.reportBtn}
+            onPress={() => router.push('/screens/AddReport')}
+          >
+            <Ionicons name="construct-outline" size={20} color="#B91C1C" />
+            <Text style={styles.reportBtnText}>Report a Vehicle Problem</Text>
+          </TouchableOpacity>
+        </>
+      )}
     </ScrollView>
-  )
+  );
 }
-/* Small Info Card Component */
-const InfoCard = ({ icon, label, value }) => (
-  <View style={styles.infoCard}>
-    <Ionicons name={icon} size={24} color="#3498db" />
-    <Text style={styles.infoValue}>{value}</Text>
-    <Text style={styles.infoLabel}>{label}</Text>
-  </View>
-);
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    padding: 16
-  },
-  header: {
-    fontSize: 26,
-    fontWeight: '700',
-    color: '#2c3e50',
-  },
-  subHeader: {
-    fontSize: 14,
-    color: '#7f8c8d',
-    marginBottom: 16,
-  },
+  container: { flex: 1, backgroundColor: '#F4F6F8' },
+  content: { padding: 16, paddingBottom: 40 },
+  pageTitle: { fontSize: 22, fontWeight: '800', color: '#0F172A', marginBottom: 14 },
 
-  vehicleCard: {
-    backgroundColor: '#34495e',
-    borderRadius: 16,
-    padding: 16,
-    marginBottom: 0,
-  },
-  vehicleTop: {
-    flexDirection: 'row',
-    gap: 14,
+  emptyCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 20,
+    padding: 32,
     alignItems: 'center',
-  },
-  vehicleName: {
-    color: '#fff',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  vehicleType: {
-    color: '#bdc3c7',
-    fontSize: 12,
-  },
-  statusRow: {
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
     marginTop: 12,
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
   },
-  statusBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  statusText: {
-    color: '#2ecc71',
-    fontSize: 13,
-  },
-  lastUpdated: {
-    color: '#bdc3c7',
-    fontSize: 11,
-  },
+  emptyTitle: { fontSize: 18, fontWeight: '800', color: '#0F172A', marginTop: 12 },
+  emptySub: { fontSize: 13, color: '#64748B', textAlign: 'center', marginTop: 6, lineHeight: 19 },
 
-  infoRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 12,
+  heroCard: {
+    backgroundColor: '#1E293B',
+    borderRadius: 20,
+    padding: 18,
+    marginBottom: 16,
+    elevation: 3,
   },
-  infoCard: {
-    width: '48%',
-    backgroundColor: '#fff',
+  heroTop: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  iconWrap: {
+    width: 50,
+    height: 50,
     borderRadius: 14,
-    padding: 16,
+    backgroundColor: '#9F2779',
+    justifyContent: 'center',
     alignItems: 'center',
-    elevation: 2,
   },
-  infoValue: {
-    fontSize: 18,
-    fontWeight: '700',
-    marginTop: 8,
-    color: '#2c3e50',
+  plateText: { fontSize: 20, fontWeight: '900', color: '#FFFFFF', letterSpacing: 0.4 },
+  modelText: { fontSize: 13, color: '#CBD5E1', marginTop: 2 },
+  statusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: 'rgba(34,197,94,0.18)',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 99,
   },
-  infoLabel: {
-    fontSize: 12,
-    color: '#7f8c8d',
-    marginTop: 4,
-  },
+  statusDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: '#4ADE80' },
+  statusText: { fontSize: 11, fontWeight: '800', color: '#86EFAC' },
 
-  tripCard: {
-    backgroundColor: '#fff',
-    borderRadius: 16,
+  heroFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 16,
+    paddingTop: 14,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255,255,255,0.12)',
+  },
+  heroStat: { flex: 1, alignItems: 'center' },
+  heroStatLabel: { fontSize: 11, color: '#94A3B8', fontWeight: '600' },
+  heroStatVal: { fontSize: 14, color: '#FFFFFF', fontWeight: '800', marginTop: 3 },
+  heroDivider: { width: 1, height: 28, backgroundColor: 'rgba(255,255,255,0.12)' },
+
+  card: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 18,
     padding: 16,
-    marginTop: 10,
-    width: "auto"
+    marginBottom: 14,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
   },
-  tripTitle: {
-    fontSize: 16,
-    fontWeight: '600',
-    marginBottom: 12,
-    color: '#2c3e50',
-  },
-  tripRow: {
+  cardTitle: { fontSize: 15, fontWeight: '800', color: '#0F172A', marginBottom: 8 },
+  row: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-    marginBottom: 10,
-  },
-  tripText: {
-    fontSize: 14,
-    color: '#34495e',
-  },
-  container: {
-    flex: 1,
-    backgroundColor: '#f3f4f6',
-    padding: 16,
-  },
-  headerCard: {
-    backgroundColor: '#fff',
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: 20,
-    borderRadius: 16,
-    elevation: 4,
-  },
-  vehicleNo: {
-    fontSize: 20,
-    fontWeight: 'bold',
-  },
-  statusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 4,
-  },
-  statusDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: '#16a34a',
-    marginRight: 6,
-  },
-  statusText: {
-    color: '#16a34a',
-    fontWeight: '600',
-  },
-  infoCard: {
-    backgroundColor: '#fff',
-    borderRadius: 16,
-    padding: 16,
-    marginTop: 15,
-    elevation: 3,
-  },
-  cardTitle: {
-    fontSize: 16,
-    fontWeight: 'bold',
-    marginBottom: 10,
-  },
-  infoRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  infoText: {
-    marginLeft: 10,
-    color: '#374151',
-  },
-  statsRow: {
-    flexDirection: 'row',
     justifyContent: 'space-between',
-    marginTop: 15,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F1F5F9',
   },
-  statBox: {
-    backgroundColor: '#fff',
-    width: '31%',
-    padding: 14,
-    borderRadius: 14,
-    alignItems: 'center',
-    elevation: 3,
-  },
-  statValue: {
-    fontWeight: 'bold',
-    marginTop: 6,
-  },
-  statLabel: {
-    fontSize: 12,
-    color: '#6b7280',
-  },
-  graphCard: {
-    backgroundColor: '#fff',
-    borderRadius: 16,
-    padding: 16,
-    marginTop: 15,
-    elevation: 3,
-  },
-  fuelRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  fuelBar: {
-    flex: 1,
-    height: 8,
-    backgroundColor: '#e5e7eb',
-    borderRadius: 10,
-    marginHorizontal: 10,
-  },
-  fuelFill: {
-    width: '65%',
-    height: 8,
-    backgroundColor: '#16a34a',
-    borderRadius: 10,
-  },
-  percent: {
-    fontWeight: 'bold',
-  },
-  alertCard: {
-    backgroundColor: '#fff',
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: 14,
-    borderRadius: 14,
-    marginTop: 15,
-    elevation: 2,
-  },
-  alertText: {
-    marginLeft: 10,
-    color: '#dc2626',
-    flex: 1,
-  },
-  actionRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginTop: 20,
-  },
-  actionBtn: {
+  lastRow: { borderBottomWidth: 0, paddingBottom: 4 },
+  rowLabel: { fontSize: 14, fontWeight: '700', color: '#1E293B' },
+  rowSub: { fontSize: 12, color: '#64748B', marginTop: 2 },
+  badge: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8 },
+  badgeText: { fontSize: 12, fontWeight: '700' },
+
+  reportBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: '#2563eb',
-    width: '48%',
-    padding: 14,
+    gap: 8,
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
     borderRadius: 14,
+    paddingVertical: 14,
   },
-  actionText: {
-    color: '#fff',
-    marginLeft: 8,
-    fontWeight: 'bold',
-  },
+  reportBtnText: { fontSize: 14, fontWeight: '800', color: '#B91C1C' },
 });
-export default fleet

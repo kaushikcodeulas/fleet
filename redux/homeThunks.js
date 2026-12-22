@@ -1,107 +1,115 @@
-import { createAsyncThunk } from "@reduxjs/toolkit";
-import axios from "axios";
+import { createAsyncThunk } from '@reduxjs/toolkit';
+import {
+  fetchMobileDashboard,
+  fetchMobileVehicle,
+  fetchMobileProfile,
+  fetchActiveTrip,
+  fetchMobileTrips,
+  fetchBookedTrips,
+  startTrip as apiStartTrip,
+  completeTrip as apiCompleteTrip,
+  syncOfflineActions,
+} from '../services/fleetApi';
+import { extractApiError } from '../services/apiClient';
+import { getOfflineQueueCount } from '../services/offlineQueue';
 
 export const getDashboardSummary = createAsyncThunk(
-  'dashboard/fetch',
-  async (userToken) => {
+  'fleet/dashboard',
+  async (_, { rejectWithValue }) => {
     try {
-      const response = await axios.get(`${process.env.EXPO_PUBLIC_API_URL}/dashboard/details`, {
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${userToken}`
-        }
-      });
-      return response.data;
+      return await fetchMobileDashboard();
     } catch (error) {
-      return error;
+      return rejectWithValue(extractApiError(error));
     }
   }
 );
 
 export const getFleetDetails = createAsyncThunk(
-  'fleet_details/fetch',
-  async (userToken) => {
+  'fleet/vehicle',
+  async (_, { rejectWithValue }) => {
     try {
-      const response = await axios.get(`${process.env.EXPO_PUBLIC_API_URL}/fleet_details/details`, {
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${userToken}`
-        }
-      });
-      return response.data;
+      return await fetchMobileVehicle();
     } catch (error) {
-      return error;
+      return rejectWithValue(extractApiError(error));
+    }
+  }
+);
+
+export const getDriverProfile = createAsyncThunk(
+  'fleet/profile',
+  async (_, { rejectWithValue }) => {
+    try {
+      return await fetchMobileProfile();
+    } catch (error) {
+      return rejectWithValue(extractApiError(error));
     }
   }
 );
 
 export const getTripDetails = createAsyncThunk(
-  'trip/fetch',
-  async (userToken) => {
+  'fleet/activeTrip',
+  async (_, { rejectWithValue }) => {
     try {
-      const response = await axios.get(`${process.env.EXPO_PUBLIC_API_URL}/trip/details`, {
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${userToken}`
-        }
-      });
-      return response.data;
+      return await fetchActiveTrip();
     } catch (error) {
-      return error;
+      return rejectWithValue(extractApiError(error));
     }
   }
 );
 
 export const getAllTrips = createAsyncThunk(
-  'alltrip/fetch',
-  async (userToken) => {
+  'fleet/allTrips',
+  async (status = 'ALL', { rejectWithValue }) => {
     try {
-      const response = await axios.get(`${process.env.EXPO_PUBLIC_API_URL}/trip/allTrips`, {
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${userToken}`
-        }
-      });
-      return response.data;
+      return await fetchMobileTrips(status);
     } catch (error) {
-      return error;
+      return rejectWithValue(extractApiError(error));
     }
   }
 );
 
 export const getBookedTrips = createAsyncThunk(
-  'bookedTrips/fetch',
-  async (userToken) => {
+  'fleet/bookedTrips',
+  async (_, { rejectWithValue }) => {
     try {
-      const response = await axios.get(`${process.env.EXPO_PUBLIC_API_URL}/trip/bookedTrips`, {
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${userToken}`
-        }
-      });
-      return response.data;
+      return await fetchBookedTrips();
     } catch (error) {
-      return error;
+      return rejectWithValue(extractApiError(error));
     }
   }
 );
 
-export const updateTripStatus = createAsyncThunk(
-  'trip/updateStatus',
-  async ({ userToken, trip_id, status, driver_lat, driver_lng }) => {
+export const startAssignedTrip = createAsyncThunk(
+  'fleet/startTrip',
+  async ({ tripId, lat, lng, odometerKm, overrideGeofence = false }, { rejectWithValue }) => {
     try {
-      const response = await axios.post(`${process.env.EXPO_PUBLIC_API_URL}/trip/changeTripStatus`, 
-        { trip_id, status, driver_lat, driver_lng },
-        {
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${userToken}`
-          }
-        }
-      );
-      return response.data;
+      return await apiStartTrip(tripId, { lat, lng, odometerKm, overrideGeofence });
     } catch (error) {
-      return error;
+      return rejectWithValue(extractApiError(error));
+    }
+  }
+);
+
+export const completeAssignedTrip = createAsyncThunk(
+  'fleet/completeTrip',
+  async ({ tripId, payload, isMultipart = false }, { rejectWithValue }) => {
+    try {
+      return await apiCompleteTrip(tripId, payload, isMultipart);
+    } catch (error) {
+      return rejectWithValue(extractApiError(error));
+    }
+  }
+);
+
+export const flushOfflineSync = createAsyncThunk(
+  'fleet/flushOffline',
+  async (_, { rejectWithValue }) => {
+    try {
+      const result = await syncOfflineActions();
+      return result;
+    } catch (error) {
+      const remaining = await getOfflineQueueCount();
+      return rejectWithValue({ message: extractApiError(error), remaining });
     }
   }
 );

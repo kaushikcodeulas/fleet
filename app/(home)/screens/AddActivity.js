@@ -1,339 +1,278 @@
-
-import React, { useState } from "react";
+import React, { useState } from 'react';
 import {
-    View,
-    Text,
-    StyleSheet,
-    TextInput,
-    TouchableOpacity,
-    ScrollView,
-    Image,
-    ActivityIndicator,
-} from "react-native";
-import * as DocumentPicker from "expo-document-picker";
-import * as ImagePicker from "expo-image-picker";
-import { Ionicons } from "@expo/vector-icons";
-import { useSelector } from "react-redux";
-import { homeValue } from "../../../redux/homeSlice";
-import axios from "axios";
-import { useRouter } from "expo-router";
-import * as ImageManipulator from 'expo-image-manipulator';
+  ActivityIndicator,
+  Alert,
+  Image,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import * as DocumentPicker from 'expo-document-picker';
+import * as ImagePicker from 'expo-image-picker';
+import { Ionicons } from '@expo/vector-icons';
+import { useDispatch, useSelector } from 'react-redux';
+import { useRouter } from 'expo-router';
+import { homeValue, setOfflinePendingCount } from '../../../redux/homeSlice';
+import { createTripActivity } from '../../../services/fleetApi';
+import { extractApiError } from '../../../services/apiClient';
 
-const AddActivity = () => {
-    const tripDetails = useSelector(homeValue)?.tripDetails?.data;
-    const userData = useSelector(homeValue)?.userData;
-    const [type, setType] = useState("Fuel");
-    const [amount, setAmount] = useState(0);
-    const [description, setDescription] = useState("");
-    const [files, setFiles] = useState([]);
-    const [loading, setLoading] = useState(false);
+const TYPES = [
+  { key: 'FUEL', label: 'Fuel' },
+  { key: 'TOLL', label: 'Toll' },
+  { key: 'TRIP_EXPENSE', label: 'Trip Expense' },
+  { key: 'MAINTENANCE', label: 'Repair' },
+  { key: 'OTHER', label: 'Other' },
+];
 
-    const router = useRouter()
+export default function AddActivityScreen() {
+  const homeData = useSelector(homeValue);
+  const activeTrip = homeData?.tripDetails?.data || homeData?.allTrips?.data?.[0];
+  const dispatch = useDispatch();
+  const router = useRouter();
 
-    const types = ["Fuel", "Trip Expense", "Other"];
+  const [activityType, setActivityType] = useState('FUEL');
+  const [amount, setAmount] = useState('');
+  const [liters, setLiters] = useState('');
+  const [odometerKm, setOdometerKm] = useState(
+    activeTrip?.vehicle?.currentMileageKm ? String(activeTrip.vehicle.currentMileageKm) : ''
+  );
+  const [description, setDescription] = useState('');
+  const [files, setFiles] = useState([]);
+  const [loading, setLoading] = useState(false);
 
-    // 📎 Pick Document
-    const pickDocument = async () => {
-        const result = await DocumentPicker.getDocumentAsync({
-            multiple: true,
-        });
+  const pickDocument = async () => {
+    const result = await DocumentPicker.getDocumentAsync({ multiple: true });
+    if (!result.canceled && result.assets) {
+      setFiles((prev) => [...prev, ...result.assets]);
+    }
+  };
 
-        if (result.assets) {
-            setFiles([...files, ...result.assets]);
-        }
-    };
+  const pickImage = async () => {
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ImagePicker.MediaTypeOptions.Images,
+      allowsMultipleSelection: true,
+      quality: 0.8,
+    });
+    if (!result.canceled && result.assets) {
+      setFiles((prev) => [...prev, ...result.assets]);
+    }
+  };
 
-    // 📸 Pick Image
-    const pickImage = async () => {
-        let result = await ImagePicker.launchImageLibraryAsync({
-            mediaTypes: ImagePicker.MediaTypeOptions.Images,
-            allowsMultipleSelection: true,
-            quality: 1,
-        });
-
-        if (!result.canceled) {
-            const allPromises = result.assets.map(async (element) => {
-                const imageUri = element.uri;
-                const manipulatedImage = await ImageManipulator.manipulateAsync(
-                    imageUri,
-                    [], // No resizing or cropping
-                    {
-                        compress: 1,
-                        format: ImageManipulator.SaveFormat.JPEG,
-                    }
-                );
-                const fileName = imageUri.split(".")[0] + "." + manipulatedImage.uri.split(".")[manipulatedImage.uri.split(".").length - 1]
-                const type = "image/" + manipulatedImage.uri.split(".")[manipulatedImage.uri.split(".").length - 1]
-                return { ...manipulatedImage, fileName: fileName, type: type };
-            });
-
-            const results = await Promise.allSettled(allPromises);
-
-            const allImages = results.map(result => {
-                if (result.status === 'fulfilled') {
-                    return result.value
-                } else {
-                    console.error(result.reason);
-                }
-            });
-            setFiles([...files, ...allImages]);
-        }
-    };
-
-    async function addActivity() {
-        const formData = new FormData();
-        files.forEach((file, index) => {
-            // Create an object in the format the server expects
-            formData.append('files[]', {
-                uri: file.uri,
-                name: file.fileName || 'upload.jpg',
-                type: file.type || 'image/jpeg',
-            });
-        });
-
-        formData.append('trip_id', tripDetails?.trip_id);
-        formData.append('description', description);
-        formData.append('amount', amount);
-        formData.append('type', type);
-        console.log(formData)
-        try {
-            const response = await axios.post(`${process.env.EXPO_PUBLIC_API_URL}/trip/addActivity`, formData, {
-                headers: {
-                    'Content-Type': 'multipart/form-data',
-                    'Authorization': `Bearer ${userData?.token}`
-                },
-                onUploadProgress: (progressEvent) => {
-                    const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total);
-                    console.log(`Upload progress: ${percentCompleted}%`);
-                },
-            });
-            return response.data;
-        } catch (error) {
-            throw error;
-        }
+  const handleSubmit = async () => {
+    if (!activeTrip?.id) {
+      Alert.alert('No Active Trip', 'Start an assigned trip before logging fuel or trip expenses.');
+      return;
+    }
+    if (!amount || Number(amount) <= 0) {
+      Alert.alert('Validation', 'Please enter a valid expense amount.');
+      return;
     }
 
-    const handleSubmit = () => {
-        const payload = {
-            type,
-            amount,
+    setLoading(true);
+    try {
+      let res;
+      if (files.length > 0) {
+        const formData = new FormData();
+        formData.append('activityType', activityType);
+        formData.append('amount', amount);
+        if (liters) formData.append('liters', liters);
+        if (odometerKm) formData.append('odometerKm', odometerKm);
+        formData.append('description', description);
+        files.forEach((file, idx) => {
+          formData.append('files', {
+            uri: file.uri,
+            name: file.name || file.fileName || `receipt_${idx}.jpg`,
+            type: file.mimeType || file.type || 'image/jpeg',
+          });
+        });
+        res = await createTripActivity(activeTrip.id, formData, true);
+      } else {
+        res = await createTripActivity(
+          activeTrip.id,
+          {
+            activityType,
+            amount: Number(amount),
+            liters: liters ? Number(liters) : undefined,
+            odometerKm: odometerKm ? Number(odometerKm) : undefined,
             description,
-            files,
-        };
-        if (!amount) {
-            alert("Please add your activity amount!");
-        }
-        else if (amount && files.length == 0) {
-            alert("Please add your expense document!");
-        } else {
-            if (loading) {
-                return;
-            }
-            setLoading(true);
-            addActivity().then((res) => {
-                if (res.status) {
-                    setType('Fuel');
-                    setDescription('');
-                    setAmount(0);
-                    setFiles([]);
-                    alert("Activity Submitted!");
-                    router.back();
-                } else {
-                    alert("Something went wrong please try again later!");
-                }
-                setLoading(false);
-            }).catch((err) => {
-                alert(`Error submitting activity: ${err.message}`);
-                setLoading(false);
-            })
-        }
-    };
+          },
+          false
+        );
+      }
 
-    return (
-        <ScrollView style={styles.container}>
-            <Text style={styles.header}>Create Activity</Text>
-            {/* 🔽 Type Selector */}
-            <Text style={styles.label}>Activity Type</Text>
-            <View style={styles.typeContainer}>
-                {types.map((item) => (
-                    <TouchableOpacity
-                        key={item}
-                        style={[
-                            styles.typeButton,
-                            type === item && styles.typeActive,
-                        ]}
-                        onPress={() => setType(item)}
-                    >
-                        <Text
-                            style={[
-                                styles.typeText,
-                                type === item && { color: "#fff" },
-                            ]}
-                        >
-                            {item}
-                        </Text>
-                    </TouchableOpacity>
-                ))}
-            </View>
+      if (res.queued) {
+        dispatch(setOfflinePendingCount(res.pendingCount));
+        Alert.alert('Queued Offline', res.message, [{ text: 'OK', onPress: () => router.back() }]);
+      } else {
+        const anomaly = res.data?.fuelAnomalyFlag;
+        Alert.alert(
+          anomaly ? 'Logged with Fuel Alert' : 'Expense Submitted',
+          anomaly ? res.data.fuelAnomalyReason : res.message || 'Activity synced with NaraCoo ERP.',
+          [{ text: 'OK', onPress: () => router.back() }]
+        );
+      }
+    } catch (err) {
+      Alert.alert('Submission Failed', extractApiError(err));
+    } finally {
+      setLoading(false);
+    }
+  };
 
-            {/* 📝 Description */}
-            <Text style={styles.label}>Expense</Text>
-            <TextInput
-                style={styles.amountInput}
-                placeholder="Enter activity expense"
-                multiline
-                value={amount}
-                onChangeText={setAmount}
-                keyboardType="numeric"
-            />
+  return (
+    <ScrollView style={styles.container} contentContainerStyle={{ paddingBottom: 40 }} keyboardShouldPersistTaps="handled">
+      <Text style={styles.header}>Log Trip Activity</Text>
+      <Text style={styles.subHeader}>
+        {activeTrip ? `Linked to ${activeTrip.tripNo} (${activeTrip.origin} → ${activeTrip.destination})` : 'No active trip selected'}
+      </Text>
 
-            {/* 📝 Description */}
-            <Text style={styles.label}>Description</Text>
-            <TextInput
+      <Text style={styles.label}>Category</Text>
+      <View style={styles.typeContainer}>
+        {TYPES.map((item) => (
+          <TouchableOpacity
+            key={item.key}
+            style={[styles.typeButton, activityType === item.key && styles.typeActive]}
+            onPress={() => setActivityType(item.key)}
+          >
+            <Text style={[styles.typeText, activityType === item.key && { color: '#FFFFFF' }]}>
+              {item.label}
+            </Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+
+      <Text style={styles.label}>Amount ($ USD) *</Text>
+      <TextInput
+        style={styles.input}
+        placeholder="e.g. 95.50"
+        value={amount}
+        onChangeText={setAmount}
+        keyboardType="decimal-pad"
+      />
+
+      {activityType === 'FUEL' && (
+        <View style={styles.fuelBox}>
+          <Text style={styles.fuelBoxTitle}>Smart Fuel Efficiency Audit</Text>
+          <View style={styles.rowTwo}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.label}>Fuel Liters</Text>
+              <TextInput
                 style={styles.input}
-                placeholder="Enter activity details..."
-                multiline
-                value={description}
-                onChangeText={setDescription}
-            />
-
-            {/* 📎 Upload */}
-            <Text style={styles.label}>Upload Documents</Text>
-
-            <View style={styles.uploadRow}>
-                <TouchableOpacity style={styles.uploadBtn} onPress={pickImage}>
-                    <Ionicons name="image" size={20} color="#fff" />
-                    <Text style={styles.uploadText}>Images</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity style={styles.uploadBtn} onPress={pickDocument}>
-                    <Ionicons name="document" size={20} color="#fff" />
-                    <Text style={styles.uploadText}>Files</Text>
-                </TouchableOpacity>
+                placeholder="e.g. 55"
+                value={liters}
+                onChangeText={setLiters}
+                keyboardType="decimal-pad"
+              />
             </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.label}>Odometer (km)</Text>
+              <TextInput
+                style={styles.input}
+                placeholder="e.g. 48520"
+                value={odometerKm}
+                onChangeText={setOdometerKm}
+                keyboardType="numeric"
+              />
+            </View>
+          </View>
+        </View>
+      )}
 
-            {/* 📂 Preview Files */}
-            <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                {files.map((file, index) => (
-                    <View key={index} style={styles.filePreview}>
-                        {file.type?.includes("image") ? (
-                            <Image source={{ uri: file.uri }} style={styles.image} />
-                        ) : (
-                            <Ionicons name="document-text" size={40} color="#555" />
-                        )}
-                    </View>
-                ))}
-            </ScrollView>
+      <Text style={styles.label}>Description / Station Notes</Text>
+      <TextInput
+        style={[styles.input, { minHeight: 80, textAlignVertical: 'top' }]}
+        placeholder="Pump station name, toll plaza, or receipt notes..."
+        multiline
+        value={description}
+        onChangeText={setDescription}
+      />
 
-            {/* 🚀 Submit */}
-            <TouchableOpacity style={styles.submitBtn} onPress={handleSubmit}>
-                {loading ? <ActivityIndicator size={"small"} color={"#fff"} /> : <Text style={styles.submitText}>Submit Activity</Text>}
-            </TouchableOpacity>
+      <Text style={styles.label}>Receipt Photos / Files ({files.length})</Text>
+      <View style={styles.uploadRow}>
+        <TouchableOpacity style={styles.uploadBtn} onPress={pickImage}>
+          <Ionicons name="image" size={18} color="#FFFFFF" />
+          <Text style={styles.uploadText}>Receipt Photo</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={[styles.uploadBtn, { backgroundColor: '#4F46E5' }]} onPress={pickDocument}>
+          <Ionicons name="document" size={18} color="#FFFFFF" />
+          <Text style={styles.uploadText}>Attach PDF/Doc</Text>
+        </TouchableOpacity>
+      </View>
+
+      {files.length > 0 && (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 10 }}>
+          {files.map((file, idx) => (
+            <View key={idx} style={styles.filePreview}>
+              {String(file.mimeType || file.type || '').includes('image') ? (
+                <Image source={{ uri: file.uri }} style={styles.image} />
+              ) : (
+                <Ionicons name="document-text" size={32} color="#475569" />
+              )}
+            </View>
+          ))}
         </ScrollView>
-    );
+      )}
+
+      <TouchableOpacity style={[styles.submitBtn, loading && { opacity: 0.7 }]} onPress={handleSubmit} disabled={loading}>
+        {loading ? <ActivityIndicator size="small" color="#FFFFFF" /> : <Text style={styles.submitText}>Submit Activity</Text>}
+      </TouchableOpacity>
+    </ScrollView>
+  );
 }
+
 const styles = StyleSheet.create({
-    container: {
-        flex: 1,
-        backgroundColor: "#f5f7fb",
-        padding: 15,
-    },
-
-    header: {
-        fontSize: 22,
-        fontWeight: "bold",
-        marginBottom: 15,
-    },
-
-    label: {
-        marginTop: 10,
-        marginBottom: 5,
-        fontWeight: "600",
-    },
-
-    typeContainer: {
-        flexDirection: "row",
-        marginBottom: 10,
-    },
-
-    typeButton: {
-        padding: 10,
-        backgroundColor: "#ecf0f1",
-        borderRadius: 8,
-        marginRight: 10,
-    },
-
-    typeActive: {
-        backgroundColor: "#3498db",
-    },
-
-    typeText: {
-        fontSize: 13,
-    },
-
-    input: {
-        backgroundColor: "#fff",
-        borderRadius: 10,
-        padding: 12,
-        minHeight: 80,
-        textAlignVertical: "top",
-    },
-
-    amountInput: {
-        backgroundColor: "#fff",
-        borderRadius: 10,
-        padding: 12,
-        minHeight: 40,
-        textAlignVertical: "top",
-    },
-
-    uploadRow: {
-        flexDirection: "row",
-        marginTop: 10,
-    },
-
-    uploadBtn: {
-        flexDirection: "row",
-        alignItems: "center",
-        backgroundColor: "#2ecc71",
-        padding: 10,
-        borderRadius: 8,
-        marginRight: 10,
-    },
-
-    uploadText: {
-        color: "#fff",
-        marginLeft: 5,
-    },
-
-    filePreview: {
-        marginTop: 10,
-        marginRight: 10,
-        width: 70,
-        height: 70,
-        backgroundColor: "#fff",
-        borderRadius: 10,
-        alignItems: "center",
-        justifyContent: "center",
-    },
-
-    image: {
-        width: "100%",
-        height: "100%",
-        borderRadius: 10,
-    },
-
-    submitBtn: {
-        marginTop: 20,
-        backgroundColor: "#3498db",
-        padding: 15,
-        borderRadius: 10,
-        alignItems: "center",
-    },
-
-    submitText: {
-        color: "#fff",
-        fontWeight: "bold",
-    },
+  container: { flex: 1, backgroundColor: '#F5F7FB', padding: 16 },
+  header: { fontSize: 22, fontWeight: '800', color: '#0F172A' },
+  subHeader: { fontSize: 12, color: '#64748B', marginBottom: 14, marginTop: 2 },
+  label: { marginTop: 8, marginBottom: 6, fontSize: 12, fontWeight: '700', color: '#334155' },
+  typeContainer: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 8 },
+  typeButton: { paddingHorizontal: 13, paddingVertical: 8, backgroundColor: '#E2E8F0', borderRadius: 10 },
+  typeActive: { backgroundColor: '#9F2779' },
+  typeText: { fontSize: 12, fontWeight: '700', color: '#334155' },
+  input: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 10,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    color: '#0F172A',
+    fontSize: 14,
+  },
+  fuelBox: {
+    backgroundColor: '#EFF6FF',
+    borderRadius: 12,
+    padding: 12,
+    marginTop: 10,
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+  },
+  fuelBoxTitle: { fontSize: 12, fontWeight: '800', color: '#1D4ED8', marginBottom: 4 },
+  rowTwo: { flexDirection: 'row', gap: 10 },
+  uploadRow: { flexDirection: 'row', gap: 10, marginTop: 4 },
+  uploadBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#16A34A',
+    paddingVertical: 11,
+    borderRadius: 10,
+    gap: 6,
+  },
+  uploadText: { color: '#FFFFFF', fontWeight: '700', fontSize: 13 },
+  filePreview: {
+    marginRight: 10,
+    width: 68,
+    height: 68,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  image: { width: '100%', height: '100%' },
+  submitBtn: { marginTop: 22, backgroundColor: '#9F2779', padding: 15, borderRadius: 14, alignItems: 'center' },
+  submitText: { color: '#FFFFFF', fontWeight: '800', fontSize: 15 },
 });
-export default AddActivity

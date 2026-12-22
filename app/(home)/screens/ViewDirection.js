@@ -1,20 +1,23 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  View,
-  Text,
-  StyleSheet,
-  TouchableOpacity,
   Alert,
+  Linking,
   Platform,
-  NativeModules,
-  StatusBar as RNStatusBar
+  StatusBar as RNStatusBar,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
 } from 'react-native';
 import {
-  NavigationView,
-  useNavigation,
-  TravelMode,
+  AudioGuidance,
+  CameraPerspective,
   NavigationNightMode,
-  CameraPerspective
+  NavigationSessionStatus,
+  NavigationView,
+  RouteStatus,
+  TravelMode,
+  useNavigation,
 } from '@googlemaps/react-native-navigation-sdk';
 import * as Location from 'expo-location';
 import { useLocalSearchParams, useNavigation as useExpoNavigation, useRouter } from 'expo-router';
@@ -24,475 +27,510 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import { StatusBar } from 'expo-status-bar';
+import ExpoPip from 'expo-pip';
 import { useCommonContext } from '../../../context/CommonContext';
+import { geocodeAddress, getCurrentGPSPosition, getDistanceInMeters } from '../../../utils/locationUtils';
+import { safeJsonParse } from '../../../utils/apiUtils';
+import { sendTripLocation } from '../../../services/fleetApi';
 
-const geocodeAddress = async (addressString) => {
-  if (!addressString) return null;
-  try {
-    const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(addressString)}&key=AIzaSyBGIm2P5Vav9zkOABLCe5QIEjkhyoFpD7g`;
-    const response = await fetch(url);
-    const data = await response.json();
-    if (data.status === 'OK' && data.results && data.results.length > 0) {
-      const loc = data.results[0].geometry.location;
-      return { latitude: loc.lat, longitude: loc.lng };
-    }
-  } catch (e) {
-    console.log('Geocoding error:', e);
-  }
-  return null;
-};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const ViewDirection = () => {
+export default function ViewDirectionScreen() {
   const { navigationController, isInitialized } = useNavigation();
   const viewControllerRef = useRef(null);
+  const { isInPipMode: isInNativePip } = ExpoPip.useIsInPip();
 
-  // Global Context for PiP & Navigation State
-  const {
-    startNavigationGlobal,
-    stopNavigationGlobal,
-    enterPipMode,
-    isNavigating,
-    exitPipMode
-  } = useCommonContext();
+  const { startNavigationGlobal, stopNavigationGlobal, isNavigating, exitPipMode } = useCommonContext();
 
   const [isReady, setIsReady] = useState(false);
   const [destinationsSet, setDestinationsSet] = useState(false);
-  const [status, setStatus] = useState('Waiting for map initialization...');
+  const [isSimulated, setIsSimulated] = useState(false);
+  const [isSimDriving, setIsSimDriving] = useState(false);
+  const [authError, setAuthError] = useState(false);
+  const [resolvedCoords, setResolvedCoords] = useState([]);
+  const [status, setStatus] = useState('Initializing NaraCoo Turn-by-Turn Navigator...');
   const { cordsData, tripData } = useLocalSearchParams();
 
-  // Safely parse trip data
-  const parsedTrip = tripData
-    ? (typeof tripData === 'string' ? JSON.parse(tripData) : tripData)
-    : null;
+  const parsedTrip = safeJsonParse(tripData, null);
+  const isTripActive = parsedTrip?.status === 'IN_TRANSIT';
 
-  // Check if trip is already in started status (status 2 = Started)
-  const isTripAlreadyStarted =
-    String(parsedTrip?.status) === '2' ||
-    String(parsedTrip?.trip_status) === '2';
+  const [startNavigation, setStartNavigation] = useState(Boolean(isNavigating) || isTripActive);
+  const isTurnByTurnActive = startNavigation || Boolean(isNavigating) || isTripActive;
 
-  const [startNavigation, setStartNavigation] = useState(Boolean(isNavigating) || isTripAlreadyStarted);
+  const [isNightMode, setIsNightMode] = useState(true);
+  const [showsTraffic, setShowsTraffic] = useState(false);
 
-  // Computed state for active turn-by-turn navigation
-  const isTurnByTurnActive = startNavigation || Boolean(isNavigating) || isTripAlreadyStarted;
-
-  // Theme & Traffic state
-  const [isNightMode, setIsNightMode] = useState(true); // Default dark theme
-  const [showsTraffic, setShowsTraffic] = useState(true); // Default traffic enabled
-
-  const route = useRouter();
+  const router = useRouter();
+  const expoNavigation = useExpoNavigation();
+  const isExplicitlyStopping = useRef(false);
+  const initStartedRef = useRef(false);
 
   useEffect(() => {
-    // If returning from PiP mode or opening an active trip, keep guidance active
     exitPipMode();
-    if (isNavigating || isTripAlreadyStarted) {
+    if (isNavigating) {
       setStartNavigation(true);
-      setStatus('Navigation Active 🟢');
     }
-  }, [isNavigating, isTripAlreadyStarted]);
+  }, [isNavigating]);
 
-  const requestLocationPermission = async () => {
-    const { status } = await Location.requestForegroundPermissionsAsync();
-    if (status !== 'granted') {
-      setStatus('Location permission denied ❌');
-      return false;
-    }
-    return true;
-  };
+  // Live 15s GPS telemetry stream to NaraCoo ERP while navigating
+  useEffect(() => {
+    if (!parsedTrip?.id || !isTurnByTurnActive) return;
+    let mounted = true;
+    const ping = async () => {
+      const gps = await getCurrentGPSPosition({ silent: true });
+      if (!gps || !mounted) return;
+      sendTripLocation(parsedTrip.id, {
+        lat: gps.latitude,
+        lng: gps.longitude,
+        speedKmh: gps.speedKmh,
+        heading: gps.heading,
+        accuracyMeters: gps.accuracyMeters,
+      }).catch(() => {});
+    };
+    ping();
+    const timer = setInterval(ping, 15000);
+    return () => {
+      mounted = false;
+      clearInterval(timer);
+    };
+  }, [parsedTrip?.id, isTurnByTurnActive]);
 
-  // ── Step 1: Initialize navigator when map is ready ─────────────
   const onMapReady = async () => {
+    if (initStartedRef.current) return;
+    initStartedRef.current = true;
     try {
-      setStatus('Checking location permission...');
-      const granted = await requestLocationPermission();
-      if (!granted) return;
-
-      setStatus('Initializing navigator...');
-      const termsAccepted = await navigationController.showTermsAndConditionsDialog({
-        companyName: "Naracoo",
-        title: "Navigation Terms"
-      });
-      if (!termsAccepted) {
-        setStatus('User declined navigation terms ❌');
+      setStatus('Requesting location permission...');
+      const { status: perm } = await Location.requestForegroundPermissionsAsync();
+      if (perm !== 'granted') {
+        setStatus('Location permission denied');
+        initStartedRef.current = false;
         return;
       }
-      await navigationController.init();
 
-      setTimeout(() => {
-        setIsReady(true);
-        setStatus('Navigator initialized ✅');
-      }, 2000);
+      setStatus('Initializing Google Navigation SDK...');
+      const accepted = await navigationController.areTermsAccepted();
+      if (!accepted) {
+        const termsAccepted = await navigationController.showTermsAndConditionsDialog({
+          companyName: 'NaraCoo Fleet',
+          title: 'Navigation Terms',
+        });
+        if (!termsAccepted) {
+          setStatus('Navigation terms declined');
+          initStartedRef.current = false;
+          return;
+        }
+      }
 
+      const initStatus = await navigationController.init();
+      if (initStatus && initStatus !== NavigationSessionStatus.OK) {
+        if (initStatus === NavigationSessionStatus.NOT_AUTHORIZED) {
+          setAuthError(true);
+          setStatus('Google Navigation SDK key not authorized — use Google Maps fallback below');
+        } else {
+          setStatus(`Navigator init status: ${initStatus}`);
+        }
+        initStartedRef.current = false;
+        return;
+      }
+
+      // Explicitly enable Navigation UI on the mounted NavigationView so the route line & banner render!
+      if (viewControllerRef.current?.setNavigationUIEnabled) {
+        await viewControllerRef.current.setNavigationUIEnabled(true);
+      }
+      navigationController.startUpdatingLocation?.();
+      navigationController.setAudioGuidanceType?.(AudioGuidance.VOICE_ALERTS_AND_GUIDANCE);
+
+      await sleep(600);
+      setIsReady(true);
+      setStatus('Navigator ready • Calculating route...');
     } catch (error) {
-      setStatus('Init failed: ' + error.message);
-      console.error('Navigator init failed:', error);
+      initStartedRef.current = false;
+      setStatus(`Navigator init failed: ${error?.message || 'Unknown error'}`);
     }
   };
 
-  // ── Step 2: Set route destinations once navigator is ready ─────
   useEffect(() => {
-    if (!isReady || !navigationController) {
-      return;
-    }
+    if (!isReady || !navigationController) return;
+    let cancelled = false;
 
     const setupDestinations = async () => {
       try {
-        let rawCords = [];
-        if (cordsData) {
-          rawCords = typeof cordsData === 'string' ? JSON.parse(cordsData) : cordsData;
+        let rawCords = safeJsonParse(cordsData, []);
+        if ((!Array.isArray(rawCords) || rawCords.length < 2) && parsedTrip) {
+          const pts = [];
+          if (parsedTrip.originLat != null && parsedTrip.originLng != null) {
+            pts.push({ latitude: Number(parsedTrip.originLat), longitude: Number(parsedTrip.originLng) });
+          } else {
+            const g = await geocodeAddress(parsedTrip.originAddress || parsedTrip.origin);
+            if (g) pts.push(g);
+          }
+          for (const s of parsedTrip.stops || []) {
+            if (s.lat != null && s.lng != null) pts.push({ latitude: Number(s.lat), longitude: Number(s.lng) });
+          }
+          if (parsedTrip.destinationLat != null && parsedTrip.destinationLng != null) {
+            pts.push({ latitude: Number(parsedTrip.destinationLat), longitude: Number(parsedTrip.destinationLng) });
+          } else {
+            const g = await geocodeAddress(parsedTrip.destinationAddress || parsedTrip.destination);
+            if (g) pts.push(g);
+          }
+          rawCords = pts;
         }
 
-        if (!rawCords || !Array.isArray(rawCords) || rawCords.length < 2) {
-          if (parsedTrip) {
-            const isShipment = parsedTrip?.trip_category === 'shipment_order';
+        if (!Array.isArray(rawCords) || rawCords.length < 2) {
+          setStatus('Could not resolve origin/destination coordinates');
+          return;
+        }
+        setResolvedCoords(rawCords);
 
-            const originAddr = isShipment
-              ? (parsedTrip?.warehouse_address || parsedTrip?.warehouse_name || parsedTrip?.pick_up)
-              : (parsedTrip?.pick_up || parsedTrip?.route_pick_up);
+        const buildWaypoints = (points, skipOrigin = false) => {
+          const list = skipOrigin ? points.slice(1) : points;
+          return list.map((elem, idx) => {
+            const isLast = idx === list.length - 1;
+            const title = !skipOrigin && idx === 0 ? 'Pickup' : isLast ? 'Destination' : `Stop #${idx + (skipOrigin ? 1 : 0)}`;
+            return {
+              title,
+              position: { lat: Number(elem.latitude), lng: Number(elem.longitude) },
+            };
+          });
+        };
 
-            const destAddr = isShipment
-              ? (parsedTrip?.factory_address || parsedTrip?.factory_name || parsedTrip?.drop_in)
-              : (parsedTrip?.drop_in || parsedTrip?.route_drop_in);
+        // Ensure Navigation UI is active before setting route
+        if (viewControllerRef.current?.setNavigationUIEnabled) {
+          await viewControllerRef.current.setNavigationUIEnabled(true);
+        }
 
-            if (originAddr && destAddr) {
-              setStatus('Geocoding origin & destination addresses...');
-              const originGeo = await geocodeAddress(originAddr);
-              const destGeo = await geocodeAddress(destAddr);
+        const originPt = rawCords[0];
+        const gps = await getCurrentGPSPosition({ silent: true });
+        const distFromOriginKm =
+          gps && originPt
+            ? (getDistanceInMeters(gps.latitude, gps.longitude, originPt.latitude, originPt.longitude) || 0) / 1000
+            : null;
 
-              if (originGeo && destGeo) {
-                rawCords = [originGeo, destGeo];
-              }
-            }
+        let routeStatus;
+        let usedSimulation = false;
+
+        // If device GPS is far away (e.g. testing a remote/overseas demo trip > 500 km away),
+        // position the Navigation SDK simulator at Pickup so a real drivable route is rendered immediately.
+        if (distFromOriginKm != null && distFromOriginKm > 500) {
+          setStatus('Remote route detected • Positioning at Pickup...');
+          navigationController.simulator?.simulateLocation({
+            lat: Number(originPt.latitude),
+            lng: Number(originPt.longitude),
+          });
+          await sleep(700);
+          usedSimulation = true;
+          routeStatus = await navigationController.setDestinations(buildWaypoints(rawCords, true), {
+            routingOptions: { travelMode: TravelMode.DRIVING },
+            displayOptions: { showDestinationMarkers: true, showTrafficLights: true, showStopSigns: true },
+          });
+        } else {
+          setStatus('Calculating turn-by-turn route...');
+          routeStatus = await navigationController.setDestinations(buildWaypoints(rawCords, false), {
+            routingOptions: { travelMode: TravelMode.DRIVING },
+            displayOptions: { showDestinationMarkers: true, showTrafficLights: true, showStopSigns: true },
+          });
+
+          // If real GPS failed to lock or couldn't route to pickup, seamlessly fallback to Pickup origin
+          if (
+            routeStatus === RouteStatus.NO_ROUTE_FOUND ||
+            routeStatus === RouteStatus.LOCATION_UNKNOWN ||
+            routeStatus === RouteStatus.LOCATION_DISABLED
+          ) {
+            setStatus(`Route status (${routeStatus}) • Simulating from Pickup...`);
+            navigationController.simulator?.simulateLocation({
+              lat: Number(originPt.latitude),
+              lng: Number(originPt.longitude),
+            });
+            await sleep(700);
+            usedSimulation = true;
+            routeStatus = await navigationController.setDestinations(buildWaypoints(rawCords, true), {
+              routingOptions: { travelMode: TravelMode.DRIVING },
+              displayOptions: { showDestinationMarkers: true, showTrafficLights: true, showStopSigns: true },
+            });
           }
         }
 
-        if (!rawCords || !Array.isArray(rawCords) || rawCords.length < 2) {
-          setStatus('Error: Could not resolve destination coordinates ❌');
+        if (cancelled) return;
+
+        if (routeStatus !== RouteStatus.OK) {
+          setStatus(`Unable to draw route: ${routeStatus || 'UNKNOWN'}`);
           return;
         }
 
-        setStatus('Setting trip destination & route...');
-
-        const cords = rawCords.map((elem, index) => {
-          if (index === 0) {
-            return {
-              title: 'Pickup Location',
-              position: { lat: Number(elem.latitude), lng: Number(elem.longitude) }
-            };
-          } else if (index === rawCords.length - 1) {
-            return {
-              title: 'Drop Destination',
-              position: { lat: Number(elem.latitude), lng: Number(elem.longitude) }
-            };
-          } else {
-            return {
-              title: `Waypoint ${index}`,
-              position: { lat: Number(elem.latitude), lng: Number(elem.longitude) }
-            };
-          }
-        });
-
-        const displayOptions = {
-          showDestinationMarkers: true,
-          showTrafficLights: true,
-          showStopSigns: true,
-        };
-
-        await navigationController.setDestinations(cords, {
-          routingOptions: { travelMode: TravelMode.DRIVING },
-          displayOptions: displayOptions
-        });
-
+        setIsSimulated(usedSimulation);
         setDestinationsSet(true);
 
         if (isTurnByTurnActive) {
-          setStatus('Navigation Active 🟢');
-          try {
-            await navigationController.startGuidance();
-            startNavigationGlobal(navigationController, { cordsData, tripData });
-          } catch (e) {
-            console.log('Auto guidance start on setup:', e);
-          }
+          await navigationController.startGuidance();
+          startNavigationGlobal(navigationController, { cordsData: JSON.stringify(rawCords), tripData });
+          await viewControllerRef.current?.setFollowingPerspective(CameraPerspective.TILTED).catch(() => {});
+          setStatus(usedSimulation ? 'Turn-by-Turn Active (Pickup Origin)' : 'Turn-by-Turn Guidance Active');
         } else {
-          setStatus('Route Ready • Tap Start Guidance ✅');
+          viewControllerRef.current?.showRouteOverview?.();
+          setStatus(usedSimulation ? 'Route Ready (Pickup Origin) • Tap Start' : 'Route Ready • Tap Start Guidance');
         }
-      } catch (error) {
-        console.error('Failed to set destinations:', error);
-        setStatus('Set destination failed: ' + (error?.message || error));
+      } catch (err) {
+        if (!cancelled) {
+          setStatus(`Route setup failed: ${err?.message || err}`);
+        }
       }
     };
 
     setupDestinations();
+    return () => {
+      cancelled = true;
+    };
   }, [isReady, navigationController, cordsData, tripData]);
 
-  // ── Step 3: Start Turn-by-Turn Guidance ────────────────────────
-  const startTripWithStops = async () => {
-    if (!isReady || !navigationController) {
-      Alert.alert("Initializing", "Navigation controller is still initializing. Please wait...");
-      return;
-    }
-
-    if (!destinationsSet) {
-      Alert.alert("Destination Notice", "Destinations are currently being calculated & set. Please wait a moment.");
-      return;
-    }
-
+  const startGuidance = async () => {
+    if (!isReady || !destinationsSet || !navigationController) return;
     try {
+      await viewControllerRef.current?.setNavigationUIEnabled?.(true);
       await navigationController.startGuidance();
-      startNavigationGlobal(navigationController, { cordsData, tripData });
+      await viewControllerRef.current?.setFollowingPerspective?.(CameraPerspective.TILTED);
+      startNavigationGlobal(navigationController, { cordsData: JSON.stringify(resolvedCoords), tripData });
       setStartNavigation(true);
-      setStatus('Navigation Active 🟢');
+      setStatus(isSimulated ? 'Turn-by-Turn Active (Pickup Origin)' : 'Turn-by-Turn Guidance Active');
     } catch (error) {
-      setStatus('Navigation failed: ' + (error?.message || error));
-      Alert.alert("Navigation Error", error?.message || "Failed to start guidance.");
-      console.error(error);
+      Alert.alert('Navigation Error', error?.message || 'Failed to start guidance.');
     }
   };
 
+  const toggleSimulateDrive = () => {
+    if (!navigationController?.simulator) return;
+    if (isSimDriving) {
+      navigationController.simulator.pauseLocationSimulation?.();
+      setIsSimDriving(false);
+      setStatus('Demo Drive Paused');
+    } else {
+      navigationController.simulator.simulateLocationsAlongExistingRoute?.({ speedMultiplier: 5 });
+      setIsSimDriving(true);
+      setStatus('Simulating Live Turn-by-Turn Drive (5x)');
+    }
+  };
+
+  const openExternalGoogleMaps = () => {
+    const pts = resolvedCoords;
+    const originStr = pts[0]
+      ? `${pts[0].latitude},${pts[0].longitude}`
+      : encodeURIComponent(parsedTrip?.originAddress || parsedTrip?.origin || '');
+    const destStr = pts[pts.length - 1]
+      ? `${pts[pts.length - 1].latitude},${pts[pts.length - 1].longitude}`
+      : encodeURIComponent(parsedTrip?.destinationAddress || parsedTrip?.destination || '');
+    const url = `https://www.google.com/maps/dir/?api=1&origin=${originStr}&destination=${destStr}&travelmode=driving`;
+    Linking.openURL(url).catch(() => Alert.alert('Error', 'Could not open Google Maps app.'));
+  };
+
   const stopNavigation = async () => {
+    isExplicitlyStopping.current = true;
     try {
+      navigationController?.simulator?.stopLocationSimulation?.();
+      if (navigationController) await navigationController.stopGuidance();
       await stopNavigationGlobal();
       setStartNavigation(false);
-      setStatus('Navigation Standby');
-    } catch (error) {
-      console.error('Stop failed:', error);
+      setIsSimDriving(false);
+    } catch {
+      // ignore
+    } finally {
+      if (router.canGoBack()) router.back();
+      else router.replace('/(home)/(tabs)/manage');
     }
   };
 
   const handleMinimizeToPip = async () => {
-    // Ensure active guidance state is synced
-    if (!isNavigating && !startNavigation) {
-      if (destinationsSet && navigationController) {
-        try {
-          await navigationController.startGuidance();
-          startNavigationGlobal(navigationController, { cordsData, tripData });
-          setStartNavigation(true);
-        } catch (e) {
-          console.log('Error starting guidance for PiP:', e);
-        }
-      }
-    } else {
-      setStartNavigation(true);
-      if (navigationController) {
-        startNavigationGlobal(navigationController, { cordsData, tripData });
-      }
+    if (!startNavigation) {
+      await startGuidance();
+    } else if (navigationController) {
+      startNavigationGlobal(navigationController, { cordsData: JSON.stringify(resolvedCoords), tripData });
     }
-
-    enterPipMode();
-
     if (Platform.OS === 'android') {
       try {
-        const { enterPip, isPipSupported } = require('expo-pip');
-        const supported = await isPipSupported?.();
-        if (supported !== false && typeof enterPip === 'function') {
-          await enterPip();
-        } else if (NativeModules.PipModule && NativeModules.PipModule.enterPip) {
-          await NativeModules.PipModule.enterPip();
-        }
-      } catch (e) {
-        console.log('System PiP error:', e);
+        ExpoPip.setPictureInPictureParams({ autoEnterEnabled: true, width: 16, height: 9 });
+        ExpoPip.enterPipMode({ width: 16, height: 9 });
+      } catch {
+        // ignore PiP error on unsupported devices
       }
     }
   };
 
-  const handleRecenterLocation = async () => {
+  const handleShowOverview = () => {
+    try {
+      viewControllerRef.current?.showRouteOverview?.();
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleRecenter = async () => {
     try {
       if (viewControllerRef.current) {
         await viewControllerRef.current.setFollowingPerspective(CameraPerspective.TILTED);
-      } else if (navigationController) {
-        await navigationController.showRouteOverview();
       }
-    } catch (err) {
-      console.log('Recenter error:', err);
+    } catch {
+      // ignore
     }
   };
 
   useEffect(() => {
-    if (isInitialized) {
-      setTimeout(() => {
+    if (isInitialized && !isReady) {
+      const t = setTimeout(async () => {
+        if (viewControllerRef.current?.setNavigationUIEnabled) {
+          await viewControllerRef.current.setNavigationUIEnabled(true).catch(() => {});
+        }
         setIsReady(true);
-      }, 1500);
+      }, 800);
+      return () => clearTimeout(t);
     }
-  }, [isInitialized]);
-
-  const expoNavigation = useExpoNavigation();
+  }, [isInitialized, isReady]);
 
   useEffect(() => {
-    let isBack = false;
-    const unsubscribe = expoNavigation.addListener('beforeRemove', (e) => {
-      if (isBack) return;
-      if (isTurnByTurnActive) {
+    const unsub = expoNavigation.addListener('beforeRemove', (e) => {
+      if (isExplicitlyStopping.current) return;
+      if (isTurnByTurnActive && destinationsSet && Platform.OS === 'android') {
         e.preventDefault();
-        isBack = true;
         handleMinimizeToPip();
-        route.back();
-      } else {
-        stopNavigation();
       }
     });
+    return unsub;
+  }, [expoNavigation, isTurnByTurnActive, destinationsSet]);
 
-    return () => {
-      unsubscribe();
-    };
-  }, [expoNavigation, isTurnByTurnActive]);
+  const navViewProps = {
+    style: styles.map,
+    onMapReady,
+    onNavigationViewControllerCreated: (controller) => {
+      viewControllerRef.current = controller;
+      if (isReady) {
+        controller?.setNavigationUIEnabled?.(true).catch(() => {});
+      }
+    },
+    navigationNightMode: isNightMode ? NavigationNightMode.FORCE_NIGHT : NavigationNightMode.FORCE_DAY,
+    trafficEnabled: showsTraffic,
+    trafficPromptsEnabled: showsTraffic,
+    trafficIncidentCardsEnabled: showsTraffic,
+    headerEnabled: true,
+    footerEnabled: true,
+    speedometerEnabled: true,
+    speedLimitIconEnabled: true,
+    tripProgressBarEnabled: true,
+    myLocationEnabled: true,
+    androidStylingOptions: {
+      primaryDayModeThemeColor: '#4F46E5',
+      primaryNightModeThemeColor: '#1E1B4B',
+      headerDistanceValueTextColor: '#FFFFFF',
+      headerInstructionTextColor: '#FFFFFF',
+      headerNextStepIconColor: '#FFFFFF',
+    },
+  };
+
+  if (isInNativePip) {
+    return (
+      <View style={styles.container}>
+        <StatusBar hidden />
+        <NavigationView {...navViewProps} myLocationButtonEnabled={false} recenterButtonEnabled={false} />
+      </View>
+    );
+  }
 
   return (
     <View style={styles.container}>
       <StatusBar style="light" />
 
-      {/* Top Floating Action Overlay Bar */}
       <View style={styles.topHeaderOverlay} pointerEvents="box-none">
-        <TouchableOpacity style={styles.exitBtn} onPress={() => route.back()} activeOpacity={0.85}>
-          <Ionicons name="arrow-back" size={18} color="#ffffff" />
+        <TouchableOpacity style={styles.exitBtn} onPress={stopNavigation}>
+          <Ionicons name="arrow-back" size={17} color="#FFFFFF" />
           <Text style={styles.exitBtnText}>Back</Text>
         </TouchableOpacity>
 
-        {/* Controls Bar: Recenter, PiP, Theme & Traffic */}
         <View style={styles.topRightControls}>
-          {/* Dedicated Recenter Button */}
-          <TouchableOpacity
-            style={[styles.toolIconBtn, styles.recenterBtn]}
-            onPress={handleRecenterLocation}
-            activeOpacity={0.8}
-          >
-            <MaterialIcons name="my-location" size={16} color="#ffffff" />
-            <Text style={styles.toolIconText}>Recenter</Text>
+          <TouchableOpacity style={[styles.toolIconBtn, styles.recenterBtn]} onPress={handleShowOverview}>
+            <MaterialIcons name="alt-route" size={16} color="#FFFFFF" />
+            <Text style={styles.toolIconText}>Route</Text>
           </TouchableOpacity>
 
-          {/* PiP Minimize Button */}
-          {isTurnByTurnActive && (
-            <TouchableOpacity
-              style={[styles.toolIconBtn, styles.pipBtnActive]}
-              onPress={handleMinimizeToPip}
-              activeOpacity={0.8}
-            >
-              <MaterialIcons name="picture-in-picture-alt" size={16} color="#ffffff" />
-              <Text style={styles.toolIconText}>PiP</Text>
-            </TouchableOpacity>
-          )}
+          <TouchableOpacity style={styles.toolIconBtn} onPress={handleRecenter}>
+            <MaterialIcons name="my-location" size={16} color="#FFFFFF" />
+          </TouchableOpacity>
 
-          {/* Traffic Toggle Button */}
           <TouchableOpacity
             style={[styles.toolIconBtn, showsTraffic && styles.toolIconActive]}
-            onPress={() => setShowsTraffic(!showsTraffic)}
-            activeOpacity={0.8}
+            onPress={() => setShowsTraffic((s) => !s)}
           >
-            <MaterialCommunityIcons
-              name="traffic-light"
-              size={16}
-              color={showsTraffic ? '#ffffff' : '#94a3b8'}
-            />
-            <Text style={[styles.toolIconText, showsTraffic && { color: '#ffffff' }]}>
-              Traffic
-            </Text>
+            <MaterialCommunityIcons name="traffic-light" size={16} color={showsTraffic ? '#FFFFFF' : '#94A3B8'} />
           </TouchableOpacity>
 
-          {/* Dark / Light Theme Toggle Button */}
           <TouchableOpacity
             style={[styles.toolIconBtn, isNightMode && styles.toolIconActiveDark]}
-            onPress={() => setIsNightMode(!isNightMode)}
-            activeOpacity={0.8}
+            onPress={() => setIsNightMode((n) => !n)}
           >
-            <Ionicons
-              name={isNightMode ? 'moon' : 'sunny'}
-              size={15}
-              color="#ffffff"
-            />
-            <Text style={styles.toolIconText}>
-              {isNightMode ? 'Dark' : 'Day'}
-            </Text>
+            <Ionicons name={isNightMode ? 'moon' : 'sunny'} size={15} color="#FFFFFF" />
           </TouchableOpacity>
         </View>
       </View>
 
-      {/* Navigation View Component */}
-      <NavigationView
-        style={styles.map}
-        onMapReady={onMapReady}
-        onNavigationViewControllerCreated={(controller) => {
-          viewControllerRef.current = controller;
-        }}
-        navigationNightMode={isNightMode ? NavigationNightMode.FORCE_NIGHT : NavigationNightMode.FORCE_DAY}
-        trafficEnabled={showsTraffic}
-        trafficPromptsEnabled={true}
-        trafficIncidentCardsEnabled={true}
-        speedometerEnabled={true}
-        speedLimitIconEnabled={true}
-        tripProgressBarEnabled={true}
-        myLocationEnabled={true}
-        myLocationButtonEnabled={true}
-        recenterButtonEnabled={true}
-        androidStylingOptions={{
-          primaryDayModeThemeColor: '#4f46e5',
-          primaryNightModeThemeColor: '#1e1b4b',
-          headerDistanceValueTextColor: '#ffffff',
-          headerInstructionTextColor: '#ffffff',
-          headerNextStepIconColor: '#ffffff',
-        }}
-      />
+      <NavigationView {...navViewProps} myLocationButtonEnabled recenterButtonEnabled />
 
-      {/* Bottom Floating Control Panel */}
       <View style={styles.bottomSheetContainer} pointerEvents="box-none">
         <View style={styles.controlsCard}>
-          {/* Status Indicator Bar */}
           <View style={styles.statusRow}>
-            <View style={[styles.statusDot, isTurnByTurnActive ? styles.statusDotActive : styles.statusDotStandby]} />
-            <Text style={styles.statusText} numberOfLines={1}>
-              {status}
-            </Text>
+            <View style={[styles.statusDot, destinationsSet ? styles.statusDotActive : styles.statusDotStandby]} />
+            <Text style={styles.statusText} numberOfLines={2}>{status}</Text>
           </View>
 
-          {/* Action Buttons */}
-          {isTurnByTurnActive ? (
+          {authError ? (
+            <TouchableOpacity style={styles.startBtn} onPress={openExternalGoogleMaps}>
+              <FontAwesome6 name="diamond-turn-right" size={17} color="#FFFFFF" />
+              <Text style={styles.btnText}>Open Turn-by-Turn in Google Maps</Text>
+            </TouchableOpacity>
+          ) : isTurnByTurnActive && destinationsSet ? (
             <View style={styles.actionBtnRow}>
-              {/* PiP Floating Overlay Button */}
-              <TouchableOpacity
-                style={styles.pipActionBtn}
-                onPress={handleMinimizeToPip}
-                activeOpacity={0.85}
-              >
-                <MaterialIcons name="picture-in-picture-alt" size={18} color="#ffffff" />
-                <Text style={styles.actionBtnLabel}>PiP Mode</Text>
-              </TouchableOpacity>
-
-              {/* Stop Turn-By-Turn Navigation Button */}
-              <TouchableOpacity
-                style={styles.stopBtn}
-                onPress={stopNavigation}
-                activeOpacity={0.85}
-              >
-                <Entypo name="cross" size={18} color="#ffffff" />
-                <Text style={styles.btnText}>Stop Navigation</Text>
+              {isSimulated && (
+                <TouchableOpacity
+                  style={[styles.pipActionBtn, { backgroundColor: isSimDriving ? '#D97706' : '#10B981' }]}
+                  onPress={toggleSimulateDrive}
+                >
+                  <Ionicons name={isSimDriving ? 'pause' : 'play'} size={16} color="#FFFFFF" />
+                  <Text style={styles.actionBtnLabel}>{isSimDriving ? 'Pause' : 'Demo'}</Text>
+                </TouchableOpacity>
+              )}
+              {Platform.OS === 'android' && (
+                <TouchableOpacity style={styles.pipActionBtn} onPress={handleMinimizeToPip}>
+                  <MaterialIcons name="picture-in-picture-alt" size={17} color="#FFFFFF" />
+                  <Text style={styles.actionBtnLabel}>PiP</Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity style={styles.stopBtn} onPress={stopNavigation}>
+                <Entypo name="cross" size={18} color="#FFFFFF" />
+                <Text style={styles.btnText}>Stop</Text>
               </TouchableOpacity>
             </View>
           ) : (
-            <TouchableOpacity
-              style={[styles.startBtn, !destinationsSet && styles.btnDisabled]}
-              onPress={destinationsSet ? startTripWithStops : null}
-              disabled={!destinationsSet}
-              activeOpacity={0.85}
-            >
-              <FontAwesome6 name="location-arrow" size={18} color="#ffffff" />
-              <Text style={styles.btnText}>
-                {destinationsSet ? "Start Turn-By-Turn Guidance" : "Calculating Route..."}
-              </Text>
-            </TouchableOpacity>
+            <View style={styles.actionBtnRow}>
+              <TouchableOpacity
+                style={[styles.startBtn, { flex: 1 }, !destinationsSet && styles.btnDisabled]}
+                onPress={startGuidance}
+                disabled={!destinationsSet}
+              >
+                <FontAwesome6 name="location-arrow" size={16} color="#FFFFFF" />
+                <Text style={styles.btnText}>
+                  {destinationsSet ? 'Start Guidance' : 'Calculating Route...'}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.extMapsBtn} onPress={openExternalGoogleMaps}>
+                <MaterialCommunityIcons name="google-maps" size={18} color="#FFFFFF" />
+              </TouchableOpacity>
+            </View>
           )}
         </View>
       </View>
     </View>
   );
-};
+}
 
-const topPadding = Platform.OS === 'ios' ? 48 : (RNStatusBar.currentHeight ? RNStatusBar.currentHeight + 8 : 16);
+const topPadding = Platform.OS === 'ios' ? 48 : RNStatusBar.currentHeight ? RNStatusBar.currentHeight + 8 : 16;
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#0f172a',
-  },
-  map: {
-    flex: 1,
-  },
+  container: { flex: 1, backgroundColor: '#0F172A' },
+  map: { flex: 1 },
   topHeaderOverlay: {
     position: 'absolute',
     top: topPadding,
@@ -512,166 +550,38 @@ const styles = StyleSheet.create({
     borderRadius: 20,
     gap: 5,
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.18)',
-    elevation: 6,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.25,
-    shadowRadius: 5,
+    borderColor: 'rgba(255,255,255,0.18)',
   },
-  exitBtnText: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#ffffff',
-  },
-  topRightControls: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
+  exitBtnText: { fontSize: 13, fontWeight: '700', color: '#FFFFFF' },
+  topRightControls: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   toolIconBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: 'rgba(15, 23, 42, 0.88)',
     paddingHorizontal: 10,
-    paddingVertical: 6,
+    paddingVertical: 7,
     borderRadius: 18,
-    gap: 5,
+    gap: 4,
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.18)',
-    elevation: 6,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.25,
-    shadowRadius: 5,
+    borderColor: 'rgba(255,255,255,0.18)',
   },
-  recenterBtn: {
-    backgroundColor: '#3b82f6',
-    borderColor: '#60a5fa',
-  },
-  pipBtnActive: {
-    backgroundColor: '#6366f1',
-    borderColor: '#818cf8',
-  },
-  toolIconActive: {
-    backgroundColor: '#10b981',
-    borderColor: '#10b981',
-  },
-  toolIconActiveDark: {
-    backgroundColor: '#4f46e5',
-    borderColor: '#6366f1',
-  },
-  toolIconText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#ffffff',
-  },
-
-  bottomSheetContainer: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    right: 0,
-    padding: 16,
-    paddingBottom: Platform.OS === 'ios' ? 30 : 20,
-    zIndex: 30,
-  },
-  controlsCard: {
-    backgroundColor: 'rgba(15, 23, 42, 0.92)',
-    borderRadius: 22,
-    padding: 16,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.12)',
-    elevation: 8,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-  },
-  statusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 12,
-    paddingHorizontal: 4,
-    gap: 8,
-  },
-  statusDot: {
-    width: 9,
-    height: 9,
-    borderRadius: 4.5,
-  },
-  statusDotActive: {
-    backgroundColor: '#10b981',
-  },
-  statusDotStandby: {
-    backgroundColor: '#f59e0b',
-  },
-  statusText: {
-    flex: 1,
-    fontSize: 13,
-    fontWeight: '600',
-    color: '#e2e8f0',
-  },
-  actionBtnRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  pipActionBtn: {
-    flex: 0.38,
-    backgroundColor: '#3b82f6',
-    paddingVertical: 13,
-    borderRadius: 16,
-    flexDirection: 'row',
-    justifyContent: 'center',
-    alignItems: 'center',
-    gap: 6,
-    elevation: 5,
-  },
-  actionBtnLabel: {
-    color: '#ffffff',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  startBtn: {
-    backgroundColor: '#4f46e5',
-    paddingVertical: 15,
-    borderRadius: 16,
-    flexDirection: 'row',
-    justifyContent: 'center',
-    alignItems: 'center',
-    gap: 10,
-    elevation: 5,
-    shadowColor: '#4f46e5',
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.35,
-    shadowRadius: 6,
-  },
-  stopBtn: {
-    flex: 0.62,
-    backgroundColor: '#ef4444',
-    paddingVertical: 13,
-    borderRadius: 16,
-    flexDirection: 'row',
-    justifyContent: 'center',
-    alignItems: 'center',
-    gap: 6,
-    elevation: 5,
-    shadowColor: '#ef4444',
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.35,
-    shadowRadius: 6,
-  },
-  btnDisabled: {
-    backgroundColor: '#475569',
-    opacity: 0.7,
-  },
-  btnText: {
-    color: '#ffffff',
-    fontSize: 14,
-    fontWeight: '700',
-    letterSpacing: 0.2,
-  },
+  recenterBtn: { backgroundColor: '#3B82F6', borderColor: '#60A5FA' },
+  toolIconActive: { backgroundColor: '#10B981', borderColor: '#10B981' },
+  toolIconActiveDark: { backgroundColor: '#4F46E5', borderColor: '#6366F1' },
+  toolIconText: { fontSize: 11, fontWeight: '700', color: '#FFFFFF' },
+  bottomSheetContainer: { position: 'absolute', bottom: 0, left: 0, right: 0, padding: 14, paddingBottom: Platform.OS === 'ios' ? 28 : 18, zIndex: 30 },
+  controlsCard: { backgroundColor: 'rgba(15, 23, 42, 0.92)', borderRadius: 20, padding: 14, borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)' },
+  statusRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 10, gap: 8 },
+  statusDot: { width: 9, height: 9, borderRadius: 4.5 },
+  statusDotActive: { backgroundColor: '#10B981' },
+  statusDotStandby: { backgroundColor: '#F59E0B' },
+  statusText: { flex: 1, fontSize: 12, fontWeight: '600', color: '#E2E8F0' },
+  actionBtnRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  pipActionBtn: { flex: 1, backgroundColor: '#3B82F6', paddingVertical: 12, borderRadius: 14, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 5 },
+  actionBtnLabel: { color: '#FFFFFF', fontSize: 13, fontWeight: '700' },
+  startBtn: { backgroundColor: '#4F46E5', paddingVertical: 13, borderRadius: 14, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 8 },
+  extMapsBtn: { backgroundColor: '#0284C7', paddingHorizontal: 15, paddingVertical: 13, borderRadius: 14, justifyContent: 'center', alignItems: 'center' },
+  stopBtn: { flex: 1, backgroundColor: '#EF4444', paddingVertical: 12, borderRadius: 14, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 5 },
+  btnDisabled: { backgroundColor: '#475569', opacity: 0.7 },
+  btnText: { color: '#FFFFFF', fontSize: 14, fontWeight: '700' },
 });
-
-export default ViewDirection;

@@ -1,27 +1,24 @@
 import { Tabs } from 'expo-router';
 import { Platform } from 'react-native';
-import MaterialIcons from '@expo/vector-icons/MaterialIcons';
-import FontAwesome5 from '@expo/vector-icons/FontAwesome5';
-import AntDesign from '@expo/vector-icons/AntDesign';
-import FontAwesome6 from '@expo/vector-icons/FontAwesome6';
+import { Ionicons, FontAwesome5 } from '@expo/vector-icons';
 
 export default function TabLayout() {
   return (
     <Tabs
       screenOptions={{
         headerShown: false,
-        tabBarActiveTintColor: '#2563EB',
+        tabBarActiveTintColor: '#9F2779',
         tabBarInactiveTintColor: '#64748B',
         tabBarLabelStyle: {
           fontSize: 12,
-          fontWeight: '600',
+          fontWeight: '700',
           marginBottom: Platform.OS === 'ios' ? 0 : 4,
         },
         tabBarStyle: Platform.select({
           ios: {
             position: 'absolute',
-            height: 85,
-            paddingBottom: 25,
+            height: 84,
+            paddingBottom: 24,
             paddingTop: 8,
             backgroundColor: '#FFFFFF',
             borderTopWidth: 1,
@@ -30,46 +27,38 @@ export default function TabLayout() {
           default: {
             paddingTop: 8,
             paddingBottom: 8,
-            height: 65,
+            height: 64,
             backgroundColor: '#FFFFFF',
             borderTopWidth: 1,
             borderTopColor: '#E2E8F0',
             elevation: 8,
-            shadowColor: '#000',
-            shadowOffset: { width: 0, height: -2 },
-            shadowOpacity: 0.05,
-            shadowRadius: 4,
           },
         }),
-      }}>
+      }}
+    >
       <Tabs.Screen
         name="home"
         options={{
-          title: 'Dashboard',
+          title: 'Home',
           tabBarIcon: ({ color, focused }) => (
-            <MaterialIcons name="dashboard" size={focused ? 26 : 23} color={color} />
+            <Ionicons name={focused ? 'home' : 'home-outline'} size={24} color={color} />
           ),
-          headerShown: false
-        }}
-      />
-      <Tabs.Screen
-        name="fleet"
-        options={{
-          title: 'Fleet',
-          tabBarIcon: ({ color, focused }) => (
-            <FontAwesome5 name="truck" size={focused ? 24 : 21} color={color} />
-          ),
-          headerShown: false
         }}
       />
       <Tabs.Screen
         name="manage"
         options={{
-          title: 'Trip',
+          title: 'Trips',
           tabBarIcon: ({ color, focused }) => (
-            <FontAwesome6 name="map-location-dot" size={focused ? 24 : 21} color={color} />
+            <Ionicons name={focused ? 'navigate-circle' : 'navigate-circle-outline'} size={25} color={color} />
           ),
-          headerShown: false
+        }}
+      />
+      <Tabs.Screen
+        name="fleet"
+        options={{
+          title: 'Vehicle',
+          tabBarIcon: ({ color }) => <FontAwesome5 name="truck" size={20} color={color} />,
         }}
       />
       <Tabs.Screen
@@ -77,9 +66,8 @@ export default function TabLayout() {
         options={{
           title: 'Profile',
           tabBarIcon: ({ color, focused }) => (
-            <AntDesign name="user" size={focused ? 25 : 22} color={color} />
+            <Ionicons name={focused ? 'person-circle' : 'person-circle-outline'} size={25} color={color} />
           ),
-          headerShown: false
         }}
       />
     </Tabs>

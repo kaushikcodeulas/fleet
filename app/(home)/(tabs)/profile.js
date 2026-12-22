@@ -1,572 +1,297 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
-  View,
-  Text,
-  StyleSheet,
-  Image,
-  ScrollView,
-  TouchableOpacity,
-  ActivityIndicator,
   Alert,
+  Image,
   RefreshControl,
-  StatusBar
+  ScrollView,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
 } from 'react-native';
-import { FontAwesome5, MaterialCommunityIcons, Feather } from '@expo/vector-icons';
-import { router } from 'expo-router';
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { useSelector, useDispatch } from 'react-redux';
-import { homeValue, setDriverDetails } from '../../../redux/homeSlice';
-import { useCommonContext } from '../../../context/CommonContext';
-import axios from 'axios';
+import { Feather, Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { useRouter } from 'expo-router';
+import { useDispatch, useSelector } from 'react-redux';
+import { useIsFocused } from '@react-navigation/native';
+import { homeValue, resetFleetState } from '../../../redux/homeSlice';
+import { getDriverProfile } from '../../../redux/homeThunks';
+import { fetchDriverWallet, logoutDriver } from '../../../services/fleetApi';
+import { getMediaUrl } from '../../../services/apiClient';
+import { formatShortDate } from '../../../utils/config';
 
 export default function ProfileScreen() {
+  const router = useRouter();
   const dispatch = useDispatch();
+  const isFocused = useIsFocused();
+
   const homeData = useSelector(homeValue);
-  const driverDetails = homeData?.details || {};
+  const driver = homeData?.details || {};
   const userData = homeData?.userData || {};
-  const tripDetails = homeData?.tripDetails?.data;
-  const { dateFormat } = useCommonContext();
+  const stats = homeData?.profileStats || {};
+  const vehicle = userData?.vehicle || homeData?.fleetDetails?.data || null;
 
-  const [driverProfile, setDriverProfile] = useState({ total_hour: 0, total_km: 0, total_trip: 0 });
-  const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [walletNet, setWalletNet] = useState(null);
 
-  const employeeName =
-    driverDetails?.employee_name ||
-    userData?.employee_name ||
-    userData?.name ||
-    (driverDetails?.first_name ? `${driverDetails.first_name} ${driverDetails.last_name || ''}`.trim() : 'Fleet Employee');
-
-  const fetchProfileStats = useCallback(async () => {
+  const loadProfile = useCallback(async () => {
+    await dispatch(getDriverProfile());
     try {
-      if (!userData?.token) return;
-      const response = await axios.post(
-        `${process.env.EXPO_PUBLIC_API_URL}/driver_details/getDriverProfile`,
-        { id: tripDetails?.trip_id },
-        {
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${userData?.token}`
-          }
-        }
-      );
-      if (response.data?.status) {
-        setDriverProfile(response.data?.details);
+      const w = await fetchDriverWallet();
+      if (w?.summary) {
+        setWalletNet(Number(w.summary.unsettledNetBalance || 0));
       }
-    } catch (error) {
-      console.log('Error fetching driver profile stats:', error);
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
+    } catch {
+      // ignore optional wallet fetch error
     }
-  }, [userData?.token, tripDetails?.trip_id]);
-
-  const refreshProfileData = useCallback(async () => {
-    try {
-      if (!userData?.token) return;
-      const response = await fetch(`${process.env.EXPO_PUBLIC_API_URL}/driver_details/profile`, {
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${userData?.token}`
-        }
-      });
-      const data = await response.json();
-      if (data?.status && data?.details) {
-        dispatch(setDriverDetails({ details: data.details }));
-      }
-    } catch (error) {
-      console.log('Error refreshing profile data:', error);
-    }
-  }, [userData?.token, dispatch]);
+  }, [dispatch]);
 
   useEffect(() => {
-    setLoading(true);
-    fetchProfileStats();
-  }, [fetchProfileStats]);
+    if (isFocused) loadProfile();
+  }, [isFocused, loadProfile]);
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await Promise.all([fetchProfileStats(), refreshProfileData()]);
+    await loadProfile();
     setRefreshing(false);
   };
 
   const handleLogout = () => {
-    Alert.alert(
-      'Logout Confirmation',
-      'Are you sure you want to sign out of your fleet account?',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Logout',
-          style: 'destructive',
-          onPress: async () => {
-            await AsyncStorage.removeItem('userData');
-            router.replace('signin');
-          }
-        }
-      ]
-    );
+    Alert.alert('Sign Out', 'Do you want to sign out?', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Sign Out',
+        style: 'destructive',
+        onPress: async () => {
+          await logoutDriver();
+          dispatch(resetFleetState());
+          router.replace('/signin');
+        },
+      },
+    ]);
   };
+
+  const driverName = driver?.fullName || userData?.user?.fullName || 'Fleet Driver';
+  const avatarUri = getMediaUrl(driver?.avatarUrl, userData?.accessToken);
+  const ratingScore = stats?.overallScore ?? driver?.performanceScore ?? 100;
 
   const getInitials = (name) => {
-    if (!name) return 'FE';
-    const parts = name.trim().split(' ');
-    if (parts.length >= 2) return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
-    return name.substring(0, 2).toUpperCase();
+    const parts = String(name || 'FD').trim().split(' ');
+    return parts.length >= 2 ? `${parts[0][0]}${parts[1][0]}`.toUpperCase() : name.slice(0, 2).toUpperCase();
   };
 
+  const walletDisplay =
+    walletNet === null
+      ? 'View'
+      : walletNet >= 0
+      ? `$${walletNet.toFixed(0)}`
+      : `-$${Math.abs(walletNet).toFixed(0)}`;
+
   return (
-    <View style={styles.mainContainer}>
-      <StatusBar barStyle="light-content" />
-      <ScrollView
-        style={styles.container}
-        showsVerticalScrollIndicator={false}
-        refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={['#9f2779', '#4f46e5']} />
-        }
-      >
-        {/* Header Banner */}
-        <View style={styles.header}>
-          <View style={styles.topBar}>
-            <Text style={styles.headerTitle}>Fleet Profile</Text>
-            <TouchableOpacity
-              onPress={() => router.push({ pathname: '/screens/ProfileEdit' })}
-              style={styles.editBadgeBtn}
-              activeOpacity={0.8}
-            >
-              <FontAwesome5 name="user-edit" size={14} color="#ffffff" />
-              <Text style={styles.editBadgeText}>Edit</Text>
-            </TouchableOpacity>
+    <ScrollView
+      style={styles.container}
+      contentContainerStyle={styles.content}
+      showsVerticalScrollIndicator={false}
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={['#9F2779']} />}
+    >
+      {/* Clean Driver Card */}
+      <View style={styles.profileCard}>
+        {avatarUri ? (
+          <Image source={{ uri: avatarUri }} style={styles.avatar} />
+        ) : (
+          <View style={styles.fallbackAvatar}>
+            <Text style={styles.avatarInitials}>{getInitials(driverName)}</Text>
           </View>
+        )}
 
-          {/* Avatar */}
-          <View style={styles.avatarWrapper}>
-            {driverDetails?.picture ? (
-              <Image
-                source={{ uri: process.env.EXPO_PUBLIC_BASE_URL + driverDetails.picture }}
-                style={styles.avatar}
-              />
-            ) : (
-              <View style={styles.fallbackAvatar}>
-                <Text style={styles.avatarInitials}>{getInitials(employeeName)}</Text>
-              </View>
-            )}
-            <View style={styles.onlineBadge}>
-              <View style={styles.activeDot} />
-            </View>
-          </View>
+        <Text style={styles.name}>{driverName}</Text>
+        <Text style={styles.subText}>
+          {driver?.code || 'Driver'}
+          {driver?.phone ? ` • ${driver.phone}` : ''}
+        </Text>
 
-          {/* Name & Role */}
-          <Text style={styles.name}>{employeeName}</Text>
-          <Text style={styles.roleTitle}>
-            {driverDetails?.user_role ? driverDetails?.user_role : 'Professional Fleet Driver'}
+        <View style={styles.ratingPill}>
+          <Ionicons name="star" size={14} color="#F59E0B" />
+          <Text style={styles.ratingText}>{ratingScore} / 100 Driver Score</Text>
+        </View>
+      </View>
+
+      {/* 3 Simple Stats */}
+      <View style={styles.statsRow}>
+        <View style={styles.statBox}>
+          <Text style={styles.statVal}>{stats?.totalTrips || 0}</Text>
+          <Text style={styles.statLbl}>Trips</Text>
+        </View>
+        <View style={styles.statDivider} />
+        <View style={styles.statBox}>
+          <Text style={styles.statVal}>{stats?.totalKm || 0}</Text>
+          <Text style={styles.statLbl}>KM Driven</Text>
+        </View>
+        <View style={styles.statDivider} />
+        <TouchableOpacity style={styles.statBox} onPress={() => router.push('/screens/Wallet')}>
+          <Text style={[styles.statVal, { color: '#16A34A' }]}>{walletDisplay}</Text>
+          <Text style={styles.statLbl}>Wallet</Text>
+        </TouchableOpacity>
+      </View>
+
+      {/* Clean Action List */}
+      <View style={styles.menuCard}>
+        <MenuRow
+          icon="wallet-outline"
+          iconBg="#ECFDF5"
+          iconColor="#16A34A"
+          title="My Wallet & Advances"
+          subtitle="Trip cash advances & payouts"
+          onPress={() => router.push('/screens/Wallet')}
+        />
+        <MenuRow
+          icon="chatbubbles-outline"
+          iconBg="#EEF2FF"
+          iconColor="#4F46E5"
+          title="Dispatch Chat"
+          subtitle="Message Fleet Control"
+          onPress={() => router.push('/screens/DispatchChat')}
+        />
+        <MenuRow
+          icon="person-outline"
+          iconBg="#FDF2F8"
+          iconColor="#9F2779"
+          title="Edit Profile & Photo"
+          subtitle="Phone, photo & emergency contact"
+          onPress={() => router.push('/screens/ProfileEdit')}
+        />
+        <MenuRow
+          icon="log-out-outline"
+          iconBg="#FEE2E2"
+          iconColor="#DC2626"
+          title="Sign Out"
+          titleColor="#DC2626"
+          onPress={handleLogout}
+          isLast
+        />
+      </View>
+
+      {/* Compact License & Vehicle Summary */}
+      <View style={styles.infoStrip}>
+        <View style={styles.infoItem}>
+          <MaterialCommunityIcons name="card-account-details-outline" size={16} color="#64748B" />
+          <Text style={styles.infoText}>
+            License: {driver?.licenseNo || 'N/A'}
+            {driver?.licenseExpiry ? ` (Exp ${formatShortDate(driver.licenseExpiry)})` : ''}
           </Text>
-
-          {/* Driver ID Tag */}
-          {driverDetails?.driver_id ? (
-            <View style={styles.idChip}>
-              <Feather name="shield" size={13} color="#93c5fd" />
-              <Text style={styles.idChipText}>ID: {driverDetails.driver_id}</Text>
-            </View>
-          ) : null}
         </View>
-
-        {/* Stats Row */}
-        <View style={styles.statsContainer}>
-          <StatCard
-            icon="speedometer"
-            label="Total Distance"
-            value={`${driverProfile?.total_km || 0} KM`}
-            loading={loading}
-            color="#3b82f6"
-          />
-          <StatCard
-            icon="truck-delivery"
-            label="Total Trips"
-            value={`${driverProfile?.total_trip || 0}`}
-            loading={loading}
-            color="#10b981"
-          />
-          <StatCard
-            icon="clock-outline"
-            label="Hours Logged"
-            value={`${driverProfile?.total_hour || 0} hrs`}
-            loading={loading}
-            color="#8b5cf6"
-          />
-        </View>
-
-        {/* Section: Employee Information */}
-        <View style={styles.sectionContainer}>
-          <Text style={styles.sectionHeader}>Employee Information</Text>
-          <View style={styles.cardGroup}>
-            <InfoRow
-              icon="account"
-              iconColor="#6366f1"
-              label="Employee Name"
-              value={employeeName}
-            />
-            <InfoRow
-              icon="email"
-              iconColor="#3b82f6"
-              label="Email Address"
-              value={driverDetails?.email || 'N/A'}
-            />
-            <InfoRow
-              icon="phone"
-              iconColor="#10b981"
-              label="Phone Number"
-              value={driverDetails?.phone || 'Not Provided'}
-            />
-            <InfoRow
-              icon="map-marker"
-              iconColor="#f59e0b"
-              label="Base / Location"
-              value={driverDetails?.address || 'Not Provided'}
-              isLast
-            />
+        {vehicle?.plateNumber && (
+          <View style={styles.infoItem}>
+            <MaterialCommunityIcons name="truck-outline" size={16} color="#64748B" />
+            <Text style={styles.infoText}>Assigned Vehicle: {vehicle.plateNumber}</Text>
           </View>
-        </View>
-
-        {/* Section: Fleet Details */}
-        <View style={styles.sectionContainer}>
-          <Text style={styles.sectionHeader}>Fleet & Vehicle Specs</Text>
-          <View style={styles.cardGroup}>
-            <InfoRow
-              icon="truck"
-              iconColor="#0284c7"
-              label="Assigned Vehicle"
-              value={
-                driverDetails?.make
-                  ? `${driverDetails?.make} (${driverDetails?.license_plate || 'No Plate'})`
-                  : 'No Vehicle Assigned'
-              }
-            />
-            <InfoRow
-              icon="car-info"
-              iconColor="#8b5cf6"
-              label="Vehicle Type"
-              value={driverDetails?.vehicle_type || 'Standard Logistics'}
-            />
-            <InfoRow
-              icon="calendar-check"
-              iconColor="#ec4899"
-              label="Joining Date"
-              value={driverDetails?.date ? dateFormat(driverDetails?.date) : 'N/A'}
-              isLast
-            />
-          </View>
-        </View>
-
-        {/* Section: Quick Actions */}
-        <View style={styles.sectionContainer}>
-          <Text style={styles.sectionHeader}>Account & Actions</Text>
-          <View style={styles.cardGroup}>
-            <TouchableOpacity
-              style={styles.actionRow}
-              onPress={() => router.push({ pathname: '/screens/ProfileEdit' })}
-              activeOpacity={0.7}
-            >
-              <View style={[styles.actionIconBox, { backgroundColor: '#e0e7ff' }]}>
-                <Feather name="edit-3" size={18} color="#4f46e5" />
-              </View>
-              <Text style={styles.actionText}>Edit Profile Information</Text>
-              <Feather name="chevron-right" size={20} color="#94a3b8" />
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.actionRow, styles.lastRow]}
-              onPress={handleLogout}
-              activeOpacity={0.7}
-            >
-              <View style={[styles.actionIconBox, { backgroundColor: '#fee2e2' }]}>
-                <Feather name="log-out" size={18} color="#ef4444" />
-              </View>
-              <Text style={[styles.actionText, { color: '#ef4444' }]}>Sign Out</Text>
-              <Feather name="chevron-right" size={20} color="#94a3b8" />
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        <View style={styles.footerSpacing} />
-      </ScrollView>
-    </View>
+        )}
+      </View>
+    </ScrollView>
   );
 }
 
-/* Sub-components */
-
-const StatCard = ({ icon, label, value, loading, color }) => (
-  <View style={styles.statCard}>
-    <View style={[styles.statIconBg, { backgroundColor: `${color}15` }]}>
-      <MaterialCommunityIcons name={icon} size={22} color={color} />
+const MenuRow = ({ icon, iconBg, iconColor, title, subtitle, titleColor, onPress, isLast }) => (
+  <TouchableOpacity style={[styles.menuRow, isLast && styles.lastRow]} onPress={onPress}>
+    <View style={[styles.menuIcon, { backgroundColor: iconBg }]}>
+      <Ionicons name={icon} size={20} color={iconColor} />
     </View>
-    {loading ? (
-      <ActivityIndicator size="small" color={color} style={{ marginVertical: 4 }} />
-    ) : (
-      <Text style={styles.statValue}>{value}</Text>
-    )}
-    <Text style={styles.statLabel}>{label}</Text>
-  </View>
+    <View style={{ flex: 1 }}>
+      <Text style={[styles.menuTitle, titleColor ? { color: titleColor } : null]}>{title}</Text>
+      {subtitle ? <Text style={styles.menuSub}>{subtitle}</Text> : null}
+    </View>
+    <Feather name="chevron-right" size={20} color="#94A3B8" />
+  </TouchableOpacity>
 );
-
-const InfoRow = ({ icon, iconColor, label, value, isLast }) => (
-  <View style={[styles.infoRow, isLast && styles.lastRow]}>
-    <View style={[styles.infoIconBox, { backgroundColor: `${iconColor}12` }]}>
-      <MaterialCommunityIcons name={icon} size={20} color={iconColor} />
-    </View>
-    <View style={styles.infoContent}>
-      <Text style={styles.infoLabel}>{label}</Text>
-      <Text style={styles.infoValue}>{value}</Text>
-    </View>
-  </View>
-);
-
-/* Styling */
 
 const styles = StyleSheet.create({
-  mainContainer: {
-    flex: 1,
-    backgroundColor: '#f8fafc',
-  },
-  container: {
-    flex: 1,
-  },
-  header: {
-    backgroundColor: '#1e1b4b',
-    paddingTop: 45,
-    paddingBottom: 35,
-    paddingHorizontal: 20,
+  container: { flex: 1, backgroundColor: '#F4F6F8' },
+  content: { padding: 16, paddingBottom: 40 },
+
+  profileCard: {
+    backgroundColor: '#1E293B',
+    borderRadius: 22,
+    padding: 22,
     alignItems: 'center',
-    borderBottomLeftRadius: 32,
-    borderBottomRightRadius: 32,
-    elevation: 8,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.15,
-    shadowRadius: 10,
-  },
-  topBar: {
-    width: '100%',
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 20,
-  },
-  headerTitle: {
-    fontSize: 22,
-    fontWeight: '700',
-    color: '#ffffff',
-    letterSpacing: 0.3,
-  },
-  editBadgeBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(255, 255, 255, 0.15)',
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderRadius: 20,
-    gap: 6,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.25)',
-  },
-  editBadgeText: {
-    color: '#ffffff',
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  avatarWrapper: {
-    position: 'relative',
     marginBottom: 14,
+    elevation: 3,
   },
-  avatar: {
-    width: 104,
-    height: 104,
-    borderRadius: 52,
-    borderWidth: 3.5,
-    borderColor: '#ffffff',
-  },
+  avatar: { width: 84, height: 84, borderRadius: 42, borderWidth: 3, borderColor: '#FFFFFF', marginBottom: 10 },
   fallbackAvatar: {
-    width: 104,
-    height: 104,
-    borderRadius: 52,
-    backgroundColor: '#4f46e5',
+    width: 84,
+    height: 84,
+    borderRadius: 42,
+    backgroundColor: '#9F2779',
     justifyContent: 'center',
     alignItems: 'center',
-    borderWidth: 3.5,
-    borderColor: '#ffffff',
-  },
-  avatarInitials: {
-    color: '#ffffff',
-    fontSize: 34,
-    fontWeight: '700',
-  },
-  onlineBadge: {
-    position: 'absolute',
-    bottom: 4,
-    right: 4,
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    backgroundColor: '#ffffff',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  activeDot: {
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    backgroundColor: '#10b981',
-  },
-  name: {
-    fontSize: 22,
-    fontWeight: '700',
-    color: '#ffffff',
-    textAlign: 'center',
-  },
-  roleTitle: {
-    fontSize: 14,
-    color: '#cbd5e1',
-    marginTop: 4,
-    fontWeight: '500',
-  },
-  idChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(147, 197, 253, 0.15)',
-    paddingHorizontal: 12,
-    paddingVertical: 4,
-    borderRadius: 12,
-    marginTop: 10,
-    gap: 6,
-  },
-  idChipText: {
-    color: '#93c5fd',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-
-  statsContainer: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginTop: -24,
-    marginHorizontal: 18,
-    gap: 10,
-  },
-  statCard: {
-    flex: 1,
-    backgroundColor: '#ffffff',
-    borderRadius: 16,
-    paddingVertical: 14,
-    paddingHorizontal: 8,
-    alignItems: 'center',
-    elevation: 4,
-    shadowColor: '#0f172a',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.08,
-    shadowRadius: 6,
-    borderWidth: 1,
-    borderColor: '#f1f5f9',
-  },
-  statIconBg: {
-    width: 38,
-    height: 38,
-    borderRadius: 12,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginBottom: 6,
-  },
-  statValue: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: '#0f172a',
-  },
-  statLabel: {
-    fontSize: 11,
-    color: '#64748b',
-    marginTop: 2,
-    fontWeight: '500',
-  },
-
-  sectionContainer: {
-    marginTop: 22,
-    paddingHorizontal: 18,
-  },
-  sectionHeader: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: '#475569',
+    borderWidth: 3,
+    borderColor: '#FFFFFF',
     marginBottom: 10,
-    textTransform: 'uppercase',
-    letterSpacing: 0.8,
   },
-  cardGroup: {
-    backgroundColor: '#ffffff',
-    borderRadius: 18,
-    paddingHorizontal: 16,
-    elevation: 2,
-    shadowColor: '#0f172a',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 4,
-    borderWidth: 1,
-    borderColor: '#f1f5f9',
-  },
-  infoRow: {
+  avatarInitials: { color: '#FFFFFF', fontSize: 28, fontWeight: '800' },
+  name: { fontSize: 20, fontWeight: '800', color: '#FFFFFF' },
+  subText: { fontSize: 13, color: '#CBD5E1', marginTop: 3 },
+  ratingPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 14,
-    borderBottomWidth: 1,
-    borderBottomColor: '#f1f5f9',
+    gap: 6,
+    backgroundColor: 'rgba(255,255,255,0.12)',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 99,
+    marginTop: 12,
   },
-  infoIconBox: {
-    width: 38,
-    height: 38,
-    borderRadius: 10,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 14,
-  },
-  infoContent: {
-    flex: 1,
-  },
-  infoLabel: {
-    fontSize: 12,
-    color: '#64748b',
-    fontWeight: '500',
-  },
-  infoValue: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: '#0f172a',
-    marginTop: 2,
-  },
+  ratingText: { color: '#FEF3C7', fontSize: 12, fontWeight: '700' },
 
-  actionRow: {
+  statsRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 14,
-    borderBottomWidth: 1,
-    borderBottomColor: '#f1f5f9',
+    backgroundColor: '#FFFFFF',
+    borderRadius: 18,
+    paddingVertical: 16,
+    marginBottom: 14,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
   },
-  actionIconBox: {
-    width: 38,
-    height: 38,
-    borderRadius: 10,
+  statBox: { flex: 1, alignItems: 'center' },
+  statVal: { fontSize: 18, fontWeight: '800', color: '#0F172A' },
+  statLbl: { fontSize: 12, color: '#64748B', marginTop: 2, fontWeight: '600' },
+  statDivider: { width: 1, height: 32, backgroundColor: '#E2E8F0' },
+
+  menuCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 18,
+    paddingHorizontal: 14,
+    marginBottom: 14,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  menuRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 15,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F1F5F9',
+    gap: 12,
+  },
+  lastRow: { borderBottomWidth: 0 },
+  menuIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
     justifyContent: 'center',
     alignItems: 'center',
-    marginRight: 14,
   },
-  actionText: {
-    flex: 1,
-    fontSize: 15,
-    fontWeight: '600',
-    color: '#1e293b',
+  menuTitle: { fontSize: 15, fontWeight: '700', color: '#0F172A' },
+  menuSub: { fontSize: 12, color: '#64748B', marginTop: 1 },
+
+  infoStrip: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
+    padding: 14,
+    gap: 8,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
   },
-  lastRow: {
-    borderBottomWidth: 0,
-  },
-  footerSpacing: {
-    height: 40,
-  },
+  infoItem: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  infoText: { fontSize: 12, color: '#475569', fontWeight: '600' },
 });
